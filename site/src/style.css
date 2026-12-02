@@ -1,7 +1,8 @@
 /* Danmaku Enhance 官网样式
  *
  * 纯手写 CSS，零依赖、零外部请求（字体走系统栈，图标走内联 SVG）。
- * 配色跟着脚本面板走：#18191c 底 + #fb7299 主色。
+ * 配色对齐宣传图：浅粉白底 + 28px 点阵 + #fb7299 主色填充。
+ * #fb7299 在浅底上对比度只有 2.5，所以文字级强调另立 --accent-ink。
  */
 
 *,
@@ -11,16 +12,18 @@
 }
 
 :root {
-  --bg: #0b0c0f;
-  --surface: #15161a;
-  --surface-2: #1c1e23;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
-  --text: #e6e7eb;
-  --muted: #969ba5;
+  --bg: #fbf9fa;
+  --surface: #ffffff;
+  --border: rgba(24, 25, 29, 0.08);
+  --border-strong: rgba(24, 25, 29, 0.14);
+  --text: #18191d;
+  --muted: #5f6470;
   --accent: #fb7299;
-  --accent-dim: rgba(251, 114, 153, 0.14);
-  --radius: 14px;
+  --accent-ink: #c22e68;
+  --accent-dim: #fff0f3;
+  --dot: rgba(24, 25, 29, 0.13);
+  --shadow-card: 0 10px 30px -24px rgba(24, 25, 29, 0.18);
+  --radius: 16px;
   --maxw: 1040px;
 }
 
@@ -31,7 +34,9 @@ html {
 
 body {
   margin: 0;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+  background-size: 28px 28px;
   color: var(--text);
   font-family: system-ui, -apple-system, 'Segoe UI', 'Noto Sans SC',
     'Microsoft YaHei', sans-serif;
@@ -41,7 +46,7 @@ body {
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-ink);
   text-decoration: none;
 }
 
@@ -52,7 +57,7 @@ a:hover {
 code {
   padding: 0.1em 0.4em;
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(24, 25, 29, 0.06);
   font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
   font-size: 0.9em;
 }
@@ -71,7 +76,7 @@ code {
   top: 0;
   z-index: 10;
   border-bottom: 1px solid var(--border);
-  background: rgba(11, 12, 15, 0.82);
+  background: rgba(251, 249, 250, 0.82);
   backdrop-filter: blur(12px);
 }
 
@@ -124,14 +129,14 @@ code {
 }
 
 .site-nav a:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(24, 25, 29, 0.045);
   color: var(--text);
   text-decoration: none;
 }
 
 .site-nav a.is-active {
   background: var(--accent-dim);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .site-nav .gh-link {
@@ -151,7 +156,7 @@ code {
 }
 
 .site-nav .gh-link:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(24, 25, 29, 0.045);
   color: var(--text);
 }
 
@@ -161,41 +166,38 @@ code {
   position: relative;
   overflow: hidden;
   padding: 88px 0 64px;
+  /* 顶上先用页面底色压住，往下慢慢放开，和白色顶栏之间不留硬边；
+     粉色只留一团偏左的淡晕，落在标题这一侧，右侧整片留白不再整条铺粉 */
+  background:
+    linear-gradient(
+      180deg,
+      var(--bg) 0,
+      var(--bg) 40px,
+      rgba(251, 249, 250, 0) 190px
+    ),
+    radial-gradient(
+      820px 400px at 26% 0%,
+      rgba(251, 226, 232, 0.55),
+      rgba(251, 226, 232, 0.14) 56%,
+      rgba(251, 226, 232, 0) 82%
+    );
 }
 
 .hero::before {
   content: '';
   position: absolute;
-  top: -260px;
+  top: -300px;
   left: 50%;
-  width: 720px;
+  width: 760px;
   height: 520px;
   transform: translateX(-50%);
   border-radius: 50%;
   background: radial-gradient(
     circle,
-    rgba(251, 114, 153, 0.18),
-    transparent 68%
-  );
-  animation: hero-spotlight 16s ease-in-out infinite alternate;
-  pointer-events: none;
-}
-
-.hero::after {
-  content: '';
-  position: absolute;
-  top: 120px;
-  right: -220px;
-  width: 560px;
-  height: 360px;
-  border-radius: 50%;
-  background: radial-gradient(
-    circle,
-    rgba(103, 77, 199, 0.1),
+    rgba(251, 114, 153, 0.09),
     transparent 70%
   );
-  filter: blur(22px);
-  animation: hero-aurora 20s ease-in-out infinite alternate;
+  animation: hero-spotlight 16s ease-in-out infinite alternate;
   pointer-events: none;
 }
 
@@ -204,14 +206,8 @@ code {
   to { transform: translateX(-50%) translate3d(4%, 3%, 0) scale(1.04); }
 }
 
-@keyframes hero-aurora {
-  from { transform: translate3d(0, 0, 0) rotate(-4deg); opacity: 0.65; }
-  to { transform: translate3d(-70px, 35px, 0) rotate(7deg); opacity: 1; }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .hero::before,
-  .hero::after {
+  .hero::before {
     animation: none;
   }
 }
@@ -228,6 +224,7 @@ code {
   padding: 4px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 999px;
+  background: #fff;
   color: var(--muted);
   font-size: 12px;
 }
@@ -248,7 +245,10 @@ code {
 
 .hero h1 em {
   font-style: normal;
-  color: var(--accent);
+  background: linear-gradient(100deg, #d94f81, var(--accent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .hero p.lede {
@@ -284,20 +284,21 @@ code {
 
 .btn--primary {
   background: var(--accent);
-  color: #1a0d12;
+  color: #2a0e18;
 }
 
 .btn--primary:hover {
-  background: #ff8aab;
+  background: #f2618e;
 }
 
 .btn--ghost {
+  background: #fff;
   border-color: var(--border-strong);
   color: var(--text);
 }
 
 .btn--ghost:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: #fff6f9;
 }
 
 .metrics {
@@ -354,7 +355,7 @@ code {
   height: auto;
   border-radius: 12px;
   border: 1px solid var(--border-strong);
-  box-shadow: 0 24px 60px -30px rgba(0, 0, 0, 0.9);
+  box-shadow: 0 18px 44px -24px rgba(24, 25, 29, 0.22);
 }
 
 .shot figcaption {
@@ -382,11 +383,14 @@ code {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  transition: border-color 0.15s ease, transform 0.15s ease;
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease,
+    transform 0.15s ease;
 }
 
 .card:hover {
   border-color: var(--border-strong);
+  box-shadow: 0 14px 34px -26px rgba(24, 25, 29, 0.24);
   transform: translateY(-2px);
 }
 
@@ -399,7 +403,7 @@ code {
   margin-bottom: 14px;
   border-radius: 9px;
   background: var(--accent-dim);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .card .icon svg {
@@ -429,8 +433,6 @@ code {
 
 .grid--features .card--lead {
   grid-column: span 2;
-  background: linear-gradient(160deg, var(--surface-2), var(--surface));
-  border-color: var(--border-strong);
 }
 
 .grid--features .card--lead h3 {
@@ -456,6 +458,7 @@ code {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
+  box-shadow: var(--shadow-card);
 }
 
 .source .tag {
@@ -464,7 +467,7 @@ code {
   padding: 2px 8px;
   border-radius: 6px;
   background: var(--accent-dim);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-size: 11px;
   font-weight: 600;
 }
@@ -482,49 +485,89 @@ code {
 
 /* ── 步骤 ──────────────────────────────────────────────── */
 
+/* 五步改成一条竖向时间线：左侧圆形序号 + 一条贯通的连接线，右侧两栏
+   （标题 / 说明）。去掉卡片底、投影与横向分隔线，避免线和格子交叉 */
 .steps {
   display: grid;
-  gap: 12px;
-  /* 4 步一行排满 */
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0;
+  grid-template-columns: minmax(0, 1fr);
   counter-reset: step;
 }
 
 .step {
   position: relative;
-  padding: 20px 20px 20px 60px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
+  display: grid;
+  grid-template-columns: minmax(160px, 240px) minmax(0, 1fr);
+  gap: 4px 32px;
+  align-items: baseline;
+  padding: 18px 0 18px 54px;
   counter-increment: step;
 }
 
+.step:first-child {
+  padding-top: 6px;
+}
+
+.step:last-child {
+  padding-bottom: 6px;
+}
+
+/* 序号圆点：本身是不透明的，正好把连接线盖在下面，形成「线串珠子」的效果 */
 .step::before {
   content: counter(step);
   position: absolute;
-  top: 20px;
-  left: 20px;
+  z-index: 2;
+  top: 18px;
+  left: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border: 1px solid rgba(251, 114, 153, 0.34);
+  border-radius: 999px;
   background: var(--accent-dim);
-  color: var(--accent);
-  font-size: 13px;
+  color: var(--accent-ink);
+  font-size: 12px;
   font-weight: 700;
 }
 
+/* 连接线：中间各行铺满整行高度，于是跨越行边界自然连成一条；
+   首行从圆心开始、末行到圆心结束，两端都不出线头 */
+.step::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  left: 14px;
+  width: 1px;
+  background: rgba(251, 114, 153, 0.28);
+}
+
+.step:first-child::before {
+  top: 6px;
+}
+
+.step:first-child::after {
+  top: 20px;
+}
+
+.step:last-child::after {
+  bottom: auto;
+  height: 20px;
+}
+
 .step h3 {
-  margin: 0 0 6px;
-  font-size: 14px;
+  margin: 0;
+  font-size: 15px;
 }
 
 .step p {
   margin: 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.75;
 }
 
 /* ── 常见问题 ──────────────────────────────────────────── */
@@ -533,6 +576,7 @@ code {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
@@ -641,10 +685,11 @@ code {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
+  box-shadow: var(--shadow-card);
 }
 
 .release.is-latest .release-card {
-  border-color: rgba(251, 114, 153, 0.35);
+  border-color: rgba(251, 114, 153, 0.45);
 }
 
 .release-head {
@@ -670,7 +715,7 @@ code {
   padding: 1px 8px;
   border-radius: 999px;
   background: var(--accent);
-  color: #1a0d12;
+  color: #2a0e18;
   font-size: 11px;
   font-weight: 700;
 }
@@ -690,7 +735,7 @@ code {
   margin-bottom: 6px;
   padding: 1px 8px;
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(24, 25, 29, 0.055);
   color: var(--text);
   font-size: 11.5px;
   font-weight: 600;
@@ -708,7 +753,7 @@ code {
 }
 
 .group li::marker {
-  color: rgba(251, 114, 153, 0.55);
+  color: rgba(194, 46, 104, 0.75);
 }
 
 /* ── 页脚 ──────────────────────────────────────────────── */
@@ -742,6 +787,33 @@ code {
 @media (max-width: 980px) {
   .grid--features {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* 步骤清单在中等宽度下标题与说明上下叠放，连接线继续保留 */
+  .step {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding-left: 46px;
+  }
+
+  .step::before {
+    top: 20px;
+  }
+
+  .step:first-child::before {
+    top: 8px;
+  }
+
+  .step::after {
+    left: 13px;
+  }
+
+  .step:first-child::after {
+    top: 22px;
+  }
+
+  .step:last-child::after {
+    height: 22px;
   }
 }
 

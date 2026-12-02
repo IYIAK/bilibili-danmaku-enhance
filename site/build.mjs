@@ -69,7 +69,7 @@ function layout({ title, description, page, body }) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 <meta name="description" content="${esc(description)}">
-<meta name="theme-color" content="#0b0c0f">
+<meta name="theme-color" content="#fbf9fa">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23fb7299' d='M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-4.6 3.5A1 1 0 0 1 7 19.6V17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm2 4v2h2V8H6Zm4 0v2h8V8h-8Zm-4 4v2h8v-2H6Zm10 0v2h2v-2h-2Z'/%3E%3C/svg%3E">
 <style>__STYLE__</style>
 </head>
@@ -167,7 +167,7 @@ function homePage() {
     },
     {
       title: '安装脚本',
-      desc: `点击页首的「安装脚本」按钮，浏览器会自动唤起油猴的安装页，确认即可。`,
+      desc: `点击页首的「安装脚本」按钮，或直接打开<a href="${SITE.script}">安装页</a>；浏览器会自动唤起油猴的安装界面，确认即可。`,
     },
     {
       title: '启用注入',
@@ -204,21 +204,24 @@ function homePage() {
       a: `<p>不支持。直播页面不提供分段弹幕接口，脚本会跳过。</p>`,
     },
     {
-      q: '是否会与哔哩哔哩原生弹幕重复？',
-      a: `<p>默认启用「与原生去重」：比对时忽略空白、标点、全角半角与大小写，与原生弹幕时间差 ±1.5 秒、注入弹幕之间 ±1.8 秒均视为重复。如需两侧同时显示，可关闭该选项。</p>`,
-    },
-    {
       q: '如何确认运行的是最新版本？',
       a: `<p>面板标题旁常驻显示当前运行的版本号；若无版本号，说明加载的仍是旧脚本。</p>`,
     },
   ]
 
+  // 标题走两色：逗号之后那半句用 em 包起来，样式里给粉红渐变
+  const tagParts = SITE.tagline.split('，')
+  const taglineHtml =
+    tagParts.length > 1
+      ? `${esc(tagParts[0])}，<em>${esc(tagParts.slice(1).join('，'))}</em>`
+      : esc(SITE.tagline)
+
   const body = `
 <main>
   <section class="hero">
     <div class="wrap">
-      <span class="eyebrow"><span class="dot"></span>v${esc(SITE.version)} · 支持哔哩哔哩</span>
-      <h1>${esc(SITE.tagline)}</h1>
+      <span class="eyebrow"><span class="dot"></span>v${esc(SITE.version)} · 开源浏览器脚本</span>
+      <h1>${taglineHtml}</h1>
       <p class="lede">
         在哔哩哔哩看动画时，把弹弹play、其他 UP 主投稿与巴哈姆特动画疯的弹幕一并合进来。<br>
         播放器、画质与弹幕设置都保持原生，只是弹幕更多了。看哪个投稿、看哪份弹幕，从此不必绑在一起。
