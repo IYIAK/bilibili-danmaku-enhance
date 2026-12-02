@@ -1271,6 +1271,15 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   /** 播放已经开始后手动加入 URL 来源，需要提醒当前分段刷新 */
   let urlSourceNotice = ''
   let urlSourceNeedsRefresh = false
+  /**
+   * 记录「加来源那一刻」的 segments 计数。
+   *
+   * `segmentNeedsRefresh()` 是全会话累加的粘性量，一旦为真就永远为真；
+   * 只靠它判断的话，「加来源 -> 播放器重取 -> 成功注入新来源」之后提示
+   * 还会整页常驻。拿注入分段数和这个快照比，就能知道新来源是否已经吃进
+   * 某个分段。
+   */
+  let urlSourceNoticeSegments = -1
   let announcedMatch: { name: string; episodeName: string; count: number } | null = null
   let reloadHint = ''
   let reloading = false
@@ -1326,7 +1335,11 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     urlFallbackNeedsRefresh = false
     urlSourceNotice = ''
     urlSourceNeedsRefresh = false
+    urlSourceNoticeSegments = -1
     announcedMatch = null
+    // reloadHint 是「上一次探测到本段已缓存」的结论，属于旧的匹配轮次；
+    // 不清的话新一轮会先显示上一轮的刷新提示。
+    reloadHint = ''
     setComments(null)
   }
 
@@ -1410,12 +1423,28 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       debugBox.textContent = ''
       return
     }
-    if (urlSourceNotice && urlSourceNeedsRefresh) {
-      statusMain.textContent = urlSourceNotice
+    // 「手动加了 URL 来源、但当前分段可能已被播放器取走」的提示。
+    //
+    // 两个边界：
+    // 1. 匹配成功时主文案必须还是「番名 · 集名」，不能因为加了个来源就把
+    //    身份信息挤掉，所以只在未匹配成功时用 urlSourceNotice 当主文案；
+    // 2. urlSourceNeedsRefresh 是添加那一刻的快照，之后播放器若重新取过
+    //    分段并成功注入（segments 涨了），这段已经用上新来源，提示必须退场
+    //    ——否则它会整页常驻，一直让人以为需要刷新。
+    const urlSourceStale = stats.segments <= urlSourceNoticeSegments
+    if (urlSourceNotice && urlSourceNeedsRefresh && urlSourceStale) {
       const total = availableTotal()
-      statusSub.textContent = total
-        ? `共 ${total} 条，当前分段可能已缓存，刷新后生效`
-        : '当前分段可能已缓存，刷新后生效'
+      if (matchedAnime()) {
+        statusMain.textContent = `${anime!.name} · ${episode!.name}`
+        statusSub.textContent = total
+          ? `${urlSourceNotice}，当前分段可能已缓存，刷新后生效\n弹幕已就绪：共 ${total} 条`
+          : `${urlSourceNotice}，当前分段可能已缓存，刷新后生效`
+      } else {
+        statusMain.textContent = urlSourceNotice
+        statusSub.textContent = total
+          ? `共 ${total} 条，当前分段可能已缓存，刷新后生效`
+          : '当前分段可能已缓存，刷新后生效'
+      }
       pageReloadBtn.hidden = false
       debugBox.textContent = debugLine(stats)
       return
@@ -1462,7 +1491,27 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       ]
         .filter(Boolean)
         .join(' · ')
-      if (isStaleSegment()) {
+      const staleSeg = isStaleSegment()
+      if (emptyEpisodeHint) {
+        // 匹配成功但这一集弹弹play 没有弹幕：主标题已经是「番名 · 集名」，
+        // 这里补一句原因，并带上 URL 来源（若有）的条数，让用户知道
+        // 第三方弹幕其实拿到了，只是不来自弹弹play。
+        //
+        // 但若同时还是 stale（画面上那几段是按**上一集**的候选合并进去的），
+        // 就**不能**只说「该集没有弹幕」：那既盖住了「旧弹幕还在放」的事实，
+        // 又把唯一的出口藏了。两句必须同屏，且刷新按钮必须亮 —— 这是硬约定。
+        const urlTotal = getTotalCount()
+        const reason = urlTotal
+          ? `${emptyEpisodeHint}，已使用 URL 来源的 ${urlTotal} 条`
+          : emptyEpisodeHint
+        if (staleSeg) {
+          statusSub.textContent = `${reason}\n画面上仍是切换前那一集的弹幕，刷新后生效`
+          pageReloadBtn.hidden = false
+        } else {
+          statusSub.textContent = reason
+          pageReloadBtn.hidden = true
+        }
+      } else if (staleSeg) {
         // 重选集数：已注入的分段是按旧候选合并进播放器的（候选代数已前进、
         // 注入还没追平），新候选只对之后的分段生效——明说刷新生效，
         // 别让用户以为重选没成功。必须排在「已注入 N 条」前面：
@@ -1470,15 +1519,6 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         // 显示旧数据，看起来像重选没生效（toast 却说了切换集数，自相矛盾）。
         statusSub.textContent = withTotal('本段为切换集数前的弹幕，刷新后生效')
         pageReloadBtn.hidden = false
-      } else if (emptyEpisodeHint) {
-        // 匹配成功但这一集弹弹play 没有弹幕：主标题已经是「番名 · 集名」，
-        // 这里补一句原因，并带上 URL 来源（若有）的条数，让用户知道
-        // 第三方弹幕其实拿到了，只是不来自弹弹play。
-        const urlTotal = getTotalCount()
-        statusSub.textContent = urlTotal
-          ? `${emptyEpisodeHint}，已使用 URL 来源的 ${urlTotal} 条`
-          : emptyEpisodeHint
-        pageReloadBtn.hidden = true
       } else if (reloadHint) {
         // reloadDanmaku 已确认播放器没有重发当前分段。这个结果优先于
         // requests===0 的兜底提示，否则播放中重新匹配后会一直显示「等待
@@ -1493,7 +1533,12 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
             }`
           : `已注入 ${stats.injected} 条（${stats.segments} 段）${
               extra ? `（${extra}）` : ''
-            }`      } else if (stats.requests > 0 && stats.segments === 0 && stats.missed > 0) {
+            }`
+      } else if (
+        stats.requests > 0 &&
+        stats.segments === 0 &&
+        stats.missed > 0
+      ) {
         // 有几段请求是在我们手上还没有候选弹幕的时候到的（匹配还没跑完，
         // 或者这一段在开关打开前就被取走了），播放器把它们缓存在内存里
         // 不会重发，只能刷新页面。
@@ -1621,6 +1666,10 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     remove.addEventListener('click', (e) => {
       e.stopPropagation()
       removeSource(entry.key)
+      // subscribe 会跑到 applyUrlFallback()，但它返回 false 时不会重画整块
+      // 面板（比如删掉最后一条来源 → total 归零 → 只复位标志）。这里补一次
+      // 渲染，让「共 N 条 / 可能已缓存」的结论立刻跟着来源一起消失。
+      render()
     })
     head.append(name, remove)
 
@@ -1719,8 +1768,30 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     if (detached || !config.enabled) return false
     const comments = getComments()
     const total = getTotalCount()
-    if (!comments || comments.length > 0 || total <= 0) return false
+    if (total <= 0) {
+      // 来源被删光了：之前「URL 弹幕接管了这一集」的结论必须撤销，否则状态行
+      // 会停在「共 N 条 + 可能已缓存」上，一条 URL 弹幕都没有还在劝人刷新。
+      // 这里只复位状态，**不**动 hold、不触发重载 —— 删来源不该顺带改变播放
+      // 或白名单的扣留。
+      if (urlFallbackCount > 0) {
+        urlFallbackCount = 0
+        urlFallbackNeedsRefresh = false
+        if (notice && matchedAnime()) notice = ''
+        if (matchedAnime() && (comments?.length ?? 0) === 0) {
+          emptyEpisodeHint = '该集没有弹幕'
+        }
+      }
+      return false
+    }
+    if (!comments || comments.length > 0) return false
     if (total === urlFallbackCount) return true
+    // 来源变少（用户删了一条）但没删光：结论仍成立，只是条数变小。只更新计数，
+    // 不再走一遍接管流程 —— 否则会重新 releaseHold 并再弹一条「URL来源已加载」，
+    // 看上去像刚加过来源。
+    if (total < urlFallbackCount) {
+      urlFallbackCount = total
+      return true
+    }
     urlFallbackCount = total
     // 只有真的存在「播放器手里那段缺弹幕」时才提示刷新，见 segmentNeedsRefresh()。
     // 注意：必须在下面 releaseHold() **之前**取值，否则被扣住的请求放行后会
@@ -1747,14 +1818,23 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // URL 来源已接管这一集：不再需要「该集没有弹幕」的说明，
     // 副标题交给 urlFallbackCount 那个分支写「共 N 条，当前分段已注入 M 条」。
     emptyEpisodeHint = ''
-    releaseHold()
-    clearToast('hold')
-    clearToast('hold-tip')
+    // 白名单页面不走 `pickEpisode`，`giveUpHold()` 那边也刻意不放行：只要匹配
+    // 没成，扣留就继续，让用户自己挑番剧/集数。URL 来源拿到弹幕不代表匹配完成，
+    // 这里若顺手 releaseHold()，等于替白名单破例放行——用户报过「加了 URL 来源
+    // 视频就自己播了」。所以只有「匹配成功、只是这集弹弹play 没弹幕」才接管扣留。
+    const keepHolding = forced && !matchedAnime()
+    if (!keepHolding) {
+      releaseHold()
+      clearToast('hold')
+      clearToast('hold-tip')
+    }
     // 匹配成功却没有弹弹play 弹幕时，「已加载 N 条」这条 toast 仍然有用：
     // 状态行此刻显示的是番名，条数信息不能丢。
     showToast(`URL来源已加载 ${total} 条弹幕`, { key: 'count', duration: 4000 })
-    resumeIfWePaused()
-    reloadDanmaku(announcedMatch !== null || getStats().missed > 0)
+    if (!keepHolding) {
+      resumeIfWePaused()
+      reloadDanmaku(announcedMatch !== null || getStats().missed > 0)
+    }
     return true
   }
 
@@ -1896,6 +1976,9 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     anime = item
     candidateList = []
     episode = undefined
+    // 上一轮的「加了 URL 来源、可能要刷新」结论只对上一轮成立
+    urlSourceNotice = ''
+    urlSourceNeedsRefresh = false
     render()
 
     try {
@@ -1906,6 +1989,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         notice = '该番剧没有可用集数'
         anime = undefined
         settleForced('该番剧没有可用集数')
+        // 这一轮不会再自动选集了，别让 waitForLoading 继续挂着等
+        setExpecting(false)
         render()
         return
       }
@@ -1921,6 +2006,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       // 白名单页面靠这个标记把提示从「正在匹配集数」改成「请手动选择集数」，
       // 否则用户看到的是永远在转圈的一句话。
       matchSettled = true
+      // 等到用户选集才需要再扣住，这里还挂着会让分段请求白等 8 秒
+      setExpecting(false)
       render()
       if (forced) {
         // 保持暂停：白名单的约定是没对上集数就先别播，让用户自己挑一集
@@ -1932,6 +2019,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       notice = `读取集数失败：${errorMessage(error)}`
       anime = undefined
       settleForced(`读取集数失败：${errorMessage(error)}`)
+      setExpecting(false)
       render()
     }
   }
@@ -1946,6 +2034,9 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // 也才改得回去。之前这行在「没有弹幕」的 return 之后，于是那一集永远显示
     // 成「选择集数…」，看起来像没选。
     episode = ep
+    // 上一轮的「加了 URL 来源、可能要刷新」结论只对上一轮成立
+    urlSourceNotice = ''
+    urlSourceNeedsRefresh = false
     render()
 
     try {
@@ -1970,6 +2061,9 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         // URL 来源可能已经先加载完成；有数据就把它当作本集的弹幕结果，
         // 否则才保留「该集没有弹幕」的白名单暂停结论。
         if (!applyUrlFallback()) settleForced('该集没有弹幕')
+        // URL 来源恢复已经结算（上面 await 过），这一轮不会再自动选集，
+        // 别让 waitForLoading 继续挂着等。
+        setExpecting(false)
         render()
         return
       }
@@ -1983,6 +2077,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       emptyEpisodeHint = ''
       busy = false
       setComments(comments)
+      // 候选已就位，分段请求可以正常合成了
+      setExpecting(false)
       // 候选换了一版（重选集数/换番剧都会走 setComments）：已注入的分段
       // 还停留在旧候选代数上，isStaleSegment() 就能判定。此时不能报
       // 「加载成功」误导用户，要明说「当前段还是旧的，刷新生效」，
@@ -2097,12 +2193,24 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       // 「弹弹play 已有弹幕、走不到兜底分支」时补一条——那种情况下
       // applyUrlFallback 会因 comments.length > 0 直接返回，没人弹条数。
       if (entry.items.length > 0 && getStats().requests > 0) {
+        const stats = getStats()
         urlSourceNotice = `URL来源已加载 ${entry.items.length} 条弹幕`
         urlSourceNeedsRefresh = segmentNeedsRefresh()
+        // 记下此刻已注入的分段数：之后播放器若重取并吃进新来源，
+        // 这个快照能让状态行的「需刷新」及时退场。
+        urlSourceNoticeSegments = stats.segments
         // 兜底分支会弹一次；它能接管时这里就不弹，避免两条一样的
         if (!canUrlFallback()) {
           showToast(urlSourceNotice, { key: 'url-source-count', duration: 4000 })
         }
+      } else if (entry.items.length > 0 && !canUrlFallback()) {
+        // 播放器还没发过弹幕请求（通常是刚进页面就加了来源）：
+        // 没有「当前分段可能已缓存」的问题，只报一下条数，别让用户以为没生效。
+        // 兜底分支能接管时由 applyUrlFallback() 的 key='count' 提示负责。
+        showToast(`URL来源已加载 ${entry.items.length} 条弹幕`, {
+          key: 'url-source-count',
+          duration: 4000,
+        })
       }
       applyUrlFallback()
     } catch (error) {

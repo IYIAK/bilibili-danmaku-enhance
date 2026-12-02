@@ -598,7 +598,12 @@ function pickComments(
     text: entry.count > 1 ? `${entry.text} (${entry.count})` : entry.text,
     entry,
   }))
-  const survived = new Set(applyDensity(slots, filter.perMinute).kept)
+  // 密度上限属于过滤器的一部分：「已启用」关掉时整条过滤管线都该停手，
+  // 否则用户看到「原生弹幕与注入弹幕都原样显示」的说明，实际却还在被抽稀。
+  // 面板文案（panel.ts 的 filterTip）与 filters.ts 的 applyFilter 都是这个口径。
+  const survived = new Set(
+    applyDensity(slots, filter.enabled ? filter.perMinute : 0).kept
+  )
 
   // ── 6. 落成最终的响应 ──────────────────────────────────
   const finalBodies = new Array<Uint8Array | null>(decoded.records.length).fill(null)
@@ -842,18 +847,41 @@ export function isStaleSegment() {
   return false
 }
 
+/**
+ * 换集/切分P 时把「本集的分段统计」清零。
+ *
+ * 只在 countRequest 发现播放器请求的 cid 变了时调用 —— 这是唯一可靠的换集
+ * 信号（切分P 时 URL 的 p 与 __INITIAL_STATE__ 都可能不更新）。**不能**放到
+ * 面板的 onCidChange / resetForPage 里做：notifyCid 是 countRequest 同步发出
+ * 的，而面板还要先 await 一次网络往返才 setCid，等它动手时新集首段早已计过
+ * 数、甚至已经注入成功，再清零会把它们一起抹掉，状态行反而退回「等待播放器
+ * 请求弹幕…」。
+ *
+ * 刻意**不动** commentsEpoch / lastInjectedEpoch / lastInjectedOid：
+ * isStaleSegment() 靠它们判断「画面上还是上一集的弹幕」，清了就再也没法
+ * 提示用户刷新。
+ */
+function resetSegmentStats() {
+  const hook = state.stats.hook
+  state.stats = emptyStats()
+  state.stats.hook = hook
+}
+
 /** 记一次弹幕分段请求（不管开关是否开启都记，方便诊断） */
 function countRequest(request: SegRequest | undefined) {
   if (!request) return
-  state.stats.requests++
-  if (state.enabled) state.stats.armed++
+  const oid = request.oid
   // 播放器请求的 cid 变了 = 真的换集了。这条信号比读页面信息可靠得多：
   // 切分P 时 URL 上的 p 不一定更新、__INITIAL_STATE__ 也不会重写。
-  const oid = request.oid
-  if (oid && oid !== lastRequestOid) {
-    lastRequestOid = oid
-    notifyCid(oid)
+  // 首帧（lastRequestOid 还是 null）不算换集，否则会把首段统计抹掉。
+  const switched = !!oid && oid !== lastRequestOid
+  if (switched) {
+    if (lastRequestOid !== null) resetSegmentStats()
+    lastRequestOid = oid!
   }
+  state.stats.requests++
+  if (state.enabled) state.stats.armed++
+  if (switched) notifyCid(oid!)
 }
 
 /**
