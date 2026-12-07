@@ -225,6 +225,40 @@ export function getPageKey() {
   return pageKey
 }
 
+/**
+ * 只迁移页面标识，不动内存里的来源列表。
+ *
+ * 首屏 cid 补齐时页面 key 会从 `vid:*` 变成 `cid:*`；这一步不是换页，
+ * 走 setPageKey() 会递增代数、清空 entries，正在拉取的 URL 来源全丢。
+ */
+export function migratePageKey(next: string) {
+  if (!next || next === pageKey) return
+  const prev = pageKey
+  pageKey = next
+  if (entries.length > 0) {
+    persist()
+  } else {
+    // 内存里还没恢复出来源：把新 key 与旧 key 的持久化合并到新 key
+    const byUrl = new Map<string, { url: string; offsetMs: number }>()
+    for (const item of [...loadSources(next), ...loadSources(prev)]) {
+      if (!byUrl.has(item.url)) byUrl.set(item.url, item)
+    }
+    saveSources(next, [...byUrl.values()].slice(0, MAX_SOURCES))
+  }
+  if (prev) saveSources(prev, [])
+  notify()
+}
+
+/**
+ * 是否有 URL 来源还在拉取。
+ *
+ * 用途：分段请求要不要继续扣住等它。区别于 hasAnyUrlSource()——已加载完且
+ * 明确的 0 条不算在等。
+ */
+export function hasLoadingUrlSource(): boolean {
+  return entries.some((entry) => entry.loading)
+}
+
 /** 切换到新页面/新分集时清空内存状态（持久化列表保留） */
 export function resetUrlSources() {
   pageGeneration++

@@ -9,20 +9,34 @@ const OFFSET_KEY = 'bilibili-danmaku-offset-v2'
 const WHITELIST_KEY = 'bilibili-danmaku-whitelist-v1'
 
 export interface BiliConfig {
-  /** 总开关：开启后才注入弹幕 */
+  /** 总开关：关闭后不注入弹幕 */
   enabled: boolean
-  /** 与 B 站原生弹幕去重 */
-  dedupe: boolean
 }
 
+/**
+ * 默认开启。
+ *
+ * 这个默认值只影响「从没动过开关」的人；明确关掉过的用户存的是
+ * `enabled: false`，读取时照样是关的，不会被新默认值弹开。
+ */
 const DEFAULT_CONFIG: BiliConfig = {
-  enabled: false,
-  dedupe: true,
+  enabled: true,
 }
 
+/**
+ * 只读已知字段。
+ *
+ * 早期版本还存过一个「是否与原生重复判定」的开关，那个开关已经删掉、判重
+ * 变成无条件行为，所以这里不能再用展开运算符整体合并——否则旧存储里的那个
+ * 已废弃字段会被原样带回对象，下次 saveConfig() 又写回去，永远清不掉。
+ */
 export function loadConfig(): BiliConfig {
   const raw = gm.getItem<any>(CONFIG_KEY, {})
-  return { ...DEFAULT_CONFIG, ...(raw && typeof raw === 'object' ? raw : {}) }
+  const base = raw && typeof raw === 'object' ? raw : {}
+  return {
+    enabled:
+      typeof base.enabled === 'boolean' ? base.enabled : DEFAULT_CONFIG.enabled,
+  }
 }
 
 export function saveConfig(config: BiliConfig) {

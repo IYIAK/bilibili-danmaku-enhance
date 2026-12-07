@@ -1,5 +1,5 @@
 import './index.scss'
-import { installHook, resetPageState, setCid, setDedupe, setEnabled } from './hook'
+import { installHook, resetPageState, setCid, setEnabled } from './hook'
 import { isLivePage, readPageInfo } from './info'
 import { mountPanel } from './panel'
 import { loadConfig } from './store'
@@ -21,7 +21,6 @@ createSiteRunner({
     const config = loadConfig()
     resetPageState()
     setEnabled(config.enabled)
-    setDedupe(config.dedupe)
     setCid(info.cid)
 
     const panel = mountPanel(info)

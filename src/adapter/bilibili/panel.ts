@@ -21,14 +21,15 @@ import {
   getStats,
   isStaleSegment,
   onCidChange,
+  onStatsChange,
   releaseHold,
   setCid,
   setComments,
-  setDedupe,
   setEnabled,
   setExpecting,
   setHold,
   setLoading,
+  setUrlRestoring,
   traceEvent,
 } from './hook'
 import {
@@ -54,6 +55,7 @@ import {
   addSource,
   getEntries,
   getTotalCount,
+  migratePageKey,
   removeSource,
   resetUrlSources,
   restoreSources,
@@ -256,15 +258,6 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   switchInput.checked = config.enabled
   switchBox.append(switchInput, el('span', `${ROOT_CLASS}__slider`))
   switchRow.append(switchLabel, switchBox)
-
-  const dedupeRow = el('label', `${ROOT_CLASS}__row`)
-  const dedupeLabel = el('span', `${ROOT_CLASS}__label`, '与原生去重')
-  const dedupeBox = el('span', `${ROOT_CLASS}__switch`)
-  const dedupeInput = el('input') as HTMLInputElement
-  dedupeInput.type = 'checkbox'
-  dedupeInput.checked = config.dedupe
-  dedupeBox.append(dedupeInput, el('span', `${ROOT_CLASS}__slider`))
-  dedupeRow.append(dedupeLabel, dedupeBox)
 
   const status = el('div', `${ROOT_CLASS}__status`)
   const statusMain = el('div', `${ROOT_CLASS}__status-main`)
@@ -582,7 +575,6 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   const body = el('div', `${ROOT_CLASS}__body`)
   body.append(
     switchRow,
-    dedupeRow,
     status,
     ddpTitle,
     searchRow,
@@ -844,13 +836,6 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       setExpecting(false)
       clearToast()
     }
-  })
-
-  dedupeInput.addEventListener('change', () => {
-    config.dedupe = dedupeInput.checked
-    saveConfig(config)
-    setDedupe(config.dedupe)
-    render()
   })
 
   // ── UP 主白名单 ─────────────────────────────────────────
@@ -1280,6 +1265,18 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
    * 某个分段。
    */
   let urlSourceNoticeSegments = -1
+  /**
+   * URL 输入框的**错误**文案。
+   *
+   * 之前直接把错误写进 urlTip.textContent，但 render() 末尾会无条件把
+   * urlTip 复位成默认提示，而所有 `onAddUrl`/`onPasteUrl` 的 finally 里
+   * 都要 render() —— 错误刚写上去就被自己抹掉，用户只看到一闪。
+   * 所以把错误单独存一份，由 render() 统一决定显示错误还是默认提示，
+   * 下一次成功操作时清空。
+   */
+  let urlError = ''
+  /** urlError 是不是「错误」（红字）；普通提示（如「已添加，请打开开关」）不标红 */
+  let urlErrorIsError = false
   let announcedMatch: { name: string; episodeName: string; count: number } | null = null
   let reloadHint = ''
   let reloading = false
@@ -1311,7 +1308,24 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
    */
   function segmentNeedsRefresh() {
     const stats = getStats()
-    return stats.segments > 0 || stats.missed > 0
+    return stats.segments > 0 || stats.missed > 0 || stats.delivered > 0
+  }
+
+  /**
+   * 清掉所有「URL 来源」相关的提示状态。
+   *
+   * 这些字段都是**上一轮匹配**的结论：换了番剧/集数、重新搜索、把来源删光
+   * 之后，旧的「已加载 N 条」「当前分段可能已缓存」都不再成立。之前只有
+   * urlSourceNotice/urlSourceNeedsRefresh 在 pickAnime/pickEpisode 里清过，
+   * urlFallbackCount 与 urlSourceNoticeSegments 没人复位，于是删光来源后
+   * 状态行还会停在「共 N 条」上。
+   */
+  function clearUrlNotices() {
+    urlFallbackCount = 0
+    urlFallbackNeedsRefresh = false
+    urlSourceNotice = ''
+    urlSourceNeedsRefresh = false
+    urlSourceNoticeSegments = -1
   }
   // 匹配序号：每重置一次就 +1，异步链路在每个 await 之后核对。
   // 换视频/换集时上一轮的网络请求可能晚一步才回来，不拦住它就会把
@@ -1348,11 +1362,23 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     return !detached && seq === matchSeq
   }
 
+  /**
+   * 恢复本页已保存的 URL 来源。
+   *
+   * 恢复是异步的（要连网络解析第三方 XML），而 `waitForLoading()` 只看
+   * `state.comments`：匹配那边先结束、来源这边还在路上时，首段会被提前
+   * 放行，于是丢一整段。用 `setUrlRestoring` 把「来源正在恢复」这个事实
+   * 告诉 Hook，让它按「还有东西要来」处理。
+   */
   function startUrlRestore(keys: string[]) {
+    setUrlRestoring(true)
     const task = restoreSources(keys)
       .then(() => render())
       .catch((error) => {
         console.warn('[danmaku-enhance] 恢复 URL 来源失败', error)
+      })
+      .finally(() => {
+        setUrlRestoring(false)
       })
     urlRestorePromise = task
     return task
@@ -1366,10 +1392,16 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     renderUrls()
     renderWhitelist()
 
-    urlTip.classList.remove('is-error')
-    urlTip.textContent = config.enabled
-      ? 'URL来源和弹弹play可同时生效；支持时间轴偏移'
-      : '先打开上面的开关'
+    // 错误优先：上一次添加/粘贴失败时把原因留在输入框下面，直到下次操作
+    if (urlError) {
+      urlTip.classList.toggle('is-error', urlErrorIsError)
+      urlTip.textContent = urlError
+    } else {
+      urlTip.classList.remove('is-error')
+      urlTip.textContent = config.enabled
+        ? 'URL来源和弹弹play可同时生效；支持时间轴偏移'
+        : '先打开上面的开关'
+    }
   }
 
   /**
@@ -1396,6 +1428,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       `通道 xhr${stats.xhrs}/fetch${stats.fetches}`,
       `合并 ${stats.segments} 段/${stats.injected} 条`,
       `错失 ${stats.missed} 段`,
+      ...(stats.delivered ? [`交付 ${stats.delivered} 段`] : []),
       ...(stats.held ? [`扣住 ${stats.held} 段`] : []),
       `过滤 ${stats.filtered} 条／合并重复 ${stats.merged} 条` +
         (stats.droppedNative ? `／密度裁剪 ${stats.droppedNative} 条` : ''),
@@ -1405,7 +1438,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // 把「要不要提示刷新」的真实判据摆出来，方便对照面板上的提示是否合理
     line +=
       `\n判据：注入过分段=${stats.segments > 0} 错过=${stats.missed > 0}` +
-      ` → 需刷新=${stats.segments > 0 || stats.missed > 0}` +
+      ` 已交付=${stats.delivered > 0}` +
+      ` → 需刷新=${stats.segments > 0 || stats.missed > 0 || stats.delivered > 0}` +
       `（扣住=${stats.held > 0} 请求过=${stats.requests > 0}，均不参与判断）`
     if (stats.lastDetail) line += `\n${stats.lastDetail}`
     if (stats.lastState) line += `\n${stats.lastState}`
@@ -1472,6 +1506,37 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       statusSub.textContent = ''
       return
     }
+    // 没匹配上番剧、但 URL 来源已经有弹幕：这时的状态行只能靠 URL 来源说明
+    // 情况。之前所有分支都以 `notice` / `anime && episode` 为准，未匹配场景
+    // 直接落到最后的「等待匹配」，用户明明加载了 URL 弹幕却看不到任何反馈。
+    if (!busy && !matchedAnime() && getTotalCount() > 0) {
+      const total = getTotalCount()
+      // 加来源那一刻的快照：segments 没涨过就说明当前段还没吃进新来源
+      const urlSourceStale = stats.segments <= urlSourceNoticeSegments
+      const stale = urlSourceNeedsRefresh && urlSourceStale
+      if (anime) {
+        // 番名对上了、集数没选/没得选：身份信息优先，把 URL 条数放副标题
+        statusMain.textContent = `${anime.name} · 未选集`
+        if (stale) {
+          statusSub.textContent = `URL来源已加载 ${total} 条，当前分段可能已缓存，刷新后生效`
+          pageReloadBtn.hidden = false
+        } else {
+          statusSub.textContent = `请手动选择集数（URL来源已就绪 ${total} 条）`
+        }
+      } else {
+        statusMain.textContent = `URL来源已加载 ${total} 条弹幕`
+        if (stale) {
+          statusSub.textContent = '当前分段可能已缓存，刷新后生效'
+          pageReloadBtn.hidden = false
+        } else if (stats.requests === 0) {
+          statusSub.textContent = '等待播放器请求弹幕…'
+        } else {
+          statusSub.textContent = `共 ${total} 条，当前分段已注入 ${stats.injected} 条`
+        }
+      }
+      debugBox.textContent = debugLine(stats)
+      return
+    }
     if (notice) {
       statusMain.textContent = notice
       // 候选关键词最多有 12 个，全铺在状态行里会糊成一片，只露前几个
@@ -1480,6 +1545,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       statusSub.textContent = shown.length
         ? `试过：${shown.join(' / ')}${more}`
         : ''
+      debugBox.textContent = debugLine(stats)
       return
     }
     if (anime && episode) {
@@ -1666,6 +1732,9 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     remove.addEventListener('click', (e) => {
       e.stopPropagation()
       removeSource(entry.key)
+      // 删光最后一条来源：之前「URL 弹幕接管了这一集 / 共 N 条」的结论必须
+      // 一起撤销，否则状态行会停在一条不存在的来源上。
+      if (getTotalCount() === 0) clearUrlNotices()
       // subscribe 会跑到 applyUrlFallback()，但它返回 false 时不会重画整块
       // 面板（比如删掉最后一条来源 → total 归零 → 只复位标志）。这里补一次
       // 渲染，让「共 N 条 / 可能已缓存」的结论立刻跟着来源一起消失。
@@ -1781,6 +1850,10 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
           emptyEpisodeHint = '该集没有弹幕'
         }
       }
+      // 来源真的被删光了：连「加来源那刻」的快照一起复位，否则
+      // renderStatus 里 `segments <= urlSourceNoticeSegments` 还会拿旧快照
+      // 判出 stale，界面继续劝人刷新。
+      if (getTotalCount() === 0) clearUrlNotices()
       return false
     }
     if (!comments || comments.length > 0) return false
@@ -1976,9 +2049,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     anime = item
     candidateList = []
     episode = undefined
-    // 上一轮的「加了 URL 来源、可能要刷新」结论只对上一轮成立
-    urlSourceNotice = ''
-    urlSourceNeedsRefresh = false
+    // 上一轮的 URL 来源结论只对上一轮成立
+    clearUrlNotices()
     render()
 
     try {
@@ -2034,9 +2106,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // 也才改得回去。之前这行在「没有弹幕」的 return 之后，于是那一集永远显示
     // 成「选择集数…」，看起来像没选。
     episode = ep
-    // 上一轮的「加了 URL 来源、可能要刷新」结论只对上一轮成立
-    urlSourceNotice = ''
-    urlSourceNeedsRefresh = false
+    // 上一轮的 URL 来源结论只对上一轮成立
+    clearUrlNotices()
     render()
 
     try {
@@ -2134,9 +2205,14 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     anime = undefined
     episode = undefined
     episodeOptions = []
-    // 手搜也是一次匹配：在这期间到达的分段请求应该等一下，而不是带着
-    // 一份空的候选集被放行。
-    setExpecting(true)
+    // 手搜是一次新的匹配：上一轮的 URL 来源结论作废。
+    //
+    // 这里**不**登记 `setExpecting(true)`：手搜只是把候选列表摆出来，用户
+    // 还要自己点一部番、再点一集，之后才有弹幕可注入。登记了却没人注销，
+    // 每一段请求都要白等满 LOAD_WAIT_MS（8 秒）才放行——播放器整个卡住。
+    // 真正需要「等一下」的时刻是 pickEpisode，那里有对应的 setComments。
+    clearUrlNotices()
+    setExpecting(false)
     setComments(null)
     render()
 
@@ -2156,9 +2232,11 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       notice = ''
       candidateList = found.slice(0, 8)
       matchTip.textContent = `「${keyword}」共 ${found.length} 条`
+      // 候选列表已经摆出来了，到此这一步就结束了：用户还没选集，没有可注入
+      // 的候选。**不能**在这里重新 setExpecting(true)**：它没有对应的注销点，
+      // 用户不点候选时每个分段请求都要白等满 LOAD_WAIT_MS（8 秒）。
+      setExpecting(false)
       render()
-      // 候选有了，但还没选集，弹幕还不够：继续挂着，等用户点完候选。
-      setExpecting(true)
     } catch (error) {
       if (!isCurrentMatch(seq)) return
       busy = false
@@ -2181,41 +2259,41 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     if (!url || adding) return
     adding = true
     urlAddBtn.textContent = '…'
-    urlTip.classList.remove('is-error')
+    urlError = ''
     try {
       const entry = await addSource(url)
       urlInput.value = ''
-      // 播放器已经取过当前分段后再加入来源：后续分段会自动使用新来源，
-      // 但当前分段可能已经在播放器内存里，不能靠脚本重新触发请求。
-      // 只对手动添加设置这个提示，页面初始化时恢复旧来源不应反复提示刷新。
-      //
-      // toast 由 applyUrlFallback() 统一负责（key='count'），这里只在
-      // 「弹弹play 已有弹幕、走不到兜底分支」时补一条——那种情况下
-      // applyUrlFallback 会因 comments.length > 0 直接返回，没人弹条数。
-      if (entry.items.length > 0 && getStats().requests > 0) {
-        const stats = getStats()
-        urlSourceNotice = `URL来源已加载 ${entry.items.length} 条弹幕`
+      if (!config.enabled) {
+        // 开关关着的时候注入根本不会发生，弹「已加载 N 条」只会让人以为
+        // 弹幕已经生效。只在输入框下面说明一句，不弹 Toast。
+        urlError = '已添加，打开「启用注入」开关后生效'
+        urlErrorIsError = false
+        return
+      }
+      if (entry.items.length > 0) {
+        // 多条 URL 来源并存时，这里必须用**汇总**条数：之前用的是本条
+        // entry.items.length，而状态行/副标题用的是总数，两边对不上。
+        const total = getTotalCount()
+        urlSourceNotice = `URL来源已加载 ${total} 条弹幕`
         urlSourceNeedsRefresh = segmentNeedsRefresh()
         // 记下此刻已注入的分段数：之后播放器若重取并吃进新来源，
         // 这个快照能让状态行的「需刷新」及时退场。
-        urlSourceNoticeSegments = stats.segments
+        urlSourceNoticeSegments = getStats().segments
         // 兜底分支会弹一次；它能接管时这里就不弹，避免两条一样的
         if (!canUrlFallback()) {
-          showToast(urlSourceNotice, { key: 'url-source-count', duration: 4000 })
+          if (urlSourceNeedsRefresh) {
+            // 播放器手里已经有一段按旧数据合成的弹幕，光弹条数不足以让人
+            // 知道「得刷新才生效」，这里给带刷新按钮的提示（与面板同口径）。
+            showReloadToast('URL来源已加载，当前分段可能已缓存，刷新后生效')
+          } else {
+            showToast(urlSourceNotice, { key: 'url-source-count', duration: 4000 })
+          }
         }
-      } else if (entry.items.length > 0 && !canUrlFallback()) {
-        // 播放器还没发过弹幕请求（通常是刚进页面就加了来源）：
-        // 没有「当前分段可能已缓存」的问题，只报一下条数，别让用户以为没生效。
-        // 兜底分支能接管时由 applyUrlFallback() 的 key='count' 提示负责。
-        showToast(`URL来源已加载 ${entry.items.length} 条弹幕`, {
-          key: 'url-source-count',
-          duration: 4000,
-        })
       }
       applyUrlFallback()
     } catch (error) {
-      urlTip.textContent = `添加失败：${errorMessage(error)}`
-      urlTip.classList.add('is-error')
+      urlError = `添加失败：${errorMessage(error)}`
+      urlErrorIsError = true
     } finally {
       adding = false
       urlAddBtn.textContent = '添加'
@@ -2224,19 +2302,22 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   }
 
   async function onPasteUrl() {
-    urlTip.classList.remove('is-error')
+    urlError = ''
     try {
       if (!navigator.clipboard?.readText) throw new Error('clipboard-unavailable')
       const text = (await navigator.clipboard.readText()).trim()
       if (!text) {
-        urlTip.textContent = '剪贴板为空'
+        urlError = '剪贴板为空'
+        urlErrorIsError = false
         return
       }
       urlInput.value = text
       urlInput.focus()
     } catch {
-      urlTip.textContent = '浏览器未授予剪贴板权限，请使用 Ctrl+V'
-      urlTip.classList.add('is-error')
+      urlError = '浏览器未授予剪贴板权限，请使用 Ctrl+V'
+      urlErrorIsError = true
+    } finally {
+      render()
     }
   }
 
@@ -2251,6 +2332,14 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     if (opened) renderUrls()
     applyUrlFallback()
     refreshAnnouncedCount()
+    renderStatus()
+  })
+
+  // Hook 在自动放行/注入后没有任何面板入口可以回调（扣留释放、URL 源就绪
+  // 放行都发生在网络回调里），状态行会一直停在「等待…」。这里订阅一次
+  // 轻量通知，按新的 stats 重绘状态行。
+  const unsubscribeStats = onStatsChange(() => {
+    if (detached || !opened) return
     renderStatus()
   })
 
@@ -2304,7 +2393,6 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   // URL 来源是按页面存的：换视频就不该看到上一个视频的来源
   setPageKey(currentPageKey)
   setEnabled(config.enabled)
-  setDedupe(config.dedupe)
   resetUrlSources()
   render()
   // 先把上个视频的扣留状态清掉：新页面的第一段请求不该被上一页的白名单结论拖住，
@@ -2588,7 +2676,11 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
           }
           currentPageKey = nextKey
           setCid(cid)
-          setPageKey(nextKey)
+          // 这里只是给当前页面补全身份，不是换页：用 migratePageKey 而不是
+          // setPageKey —— 后者会递增 pageGeneration 并清空 entries/loadSeq，
+          // 把正在恢复或已加载的 URL 来源一起抹掉（表现为首屏加过的来源
+          // 在播放器发出首个分段请求后凭空消失）。
+          migratePageKey(nextKey)
           render()
           return
         }
@@ -2701,6 +2793,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       onBodyMutation.disconnect()
       unsubscribe()
       unsubscribeCid()
+      unsubscribeStats()
       disposeToast()
       button.remove()
       panel.remove()

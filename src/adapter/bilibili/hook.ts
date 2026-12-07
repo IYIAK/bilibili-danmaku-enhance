@@ -3,7 +3,7 @@ import { applyDensity, createBlockChecker, isSimilar, loadFilter } from './filte
 import type { FilterConfig, FilterTarget } from './filters'
 import { decodeReply, rebuildReply, replaceElemText } from './proto'
 import type { InjectElem } from './proto'
-import { collectItems, hasAnyUrlSource } from './sources/state'
+import { collectItems, hasLoadingUrlSource } from './sources/state'
 import { errorMessage } from './error'
 
 /**
@@ -72,6 +72,14 @@ interface HookStats {
   missed: number
   /** 白名单页面上被扣住过的分段请求数（扣住 = 暂时不回响应） */
   held: number
+  /**
+   * 已经交回给播放器的分段请求数（不管有没有改动内容）。
+   *
+   * 用途：识别「这一段已经被播放器取走过」。之前只靠 segments / missed
+   * 判断缓存，但当前集前 6 分钟既没有可注入弹幕、也没有候选时两者都是 0，
+   * 播放器其实早就缓存了这一段，面板却以为还能补上。
+   */
+  delivered: number
   /** 最近一次分段请求的生命周期（readyState/status/是否被中止/是否读了 response） */
   lastState: string
   /** response getter 的安装结果，装不上时这里写原因 */
@@ -80,7 +88,6 @@ interface HookStats {
 
 interface HookState {
   enabled: boolean
-  dedupe: boolean
   cid?: number
   /** 弹弹play 的弹幕 */
   comments: Comment[] | null
@@ -104,6 +111,13 @@ interface HookState {
   hold: boolean
   /** 用户手动播放了（或主动放弃等待），立刻放行所有扣住的响应 */
   holdReleased: boolean
+  /**
+   * URL 来源正在从持久化恢复（restoreSources 在跑）。
+   *
+   * 恢复期间 collectItems() 还是空的，但马上就会有——普通页面的首段请求
+   * 如果在这时候被判「没有候选」放行，播放器按 cid 缓存后不会重发。
+   */
+  urlRestoring: boolean
   stats: HookStats
 }
 
@@ -120,12 +134,12 @@ type XHRWithContext = XMLHttpRequest & {
 
 const state: HookState = {
   enabled: false,
-  dedupe: true,
   comments: null,
   loading: null,
   expecting: false,
   hold: false,
   holdReleased: false,
+  urlRestoring: false,
   stats: emptyStats(),
 }
 
@@ -137,14 +151,6 @@ export function getEnabled() {
 
 export function setEnabled(enabled: boolean) {
   state.enabled = enabled
-}
-
-export function getDedupe() {
-  return state.dedupe
-}
-
-export function setDedupe(dedupe: boolean) {
-  state.dedupe = dedupe
 }
 
 export function setCid(cid?: number) {
@@ -199,6 +205,11 @@ export function getHold() {
   return state.hold
 }
 
+/** URL 来源正在从持久化恢复：分段请求值得再多等一会儿 */
+export function setUrlRestoring(restoring: boolean) {
+  state.urlRestoring = restoring
+}
+
 /** 立刻放行所有扣住的响应（用户手动播放 / 主动放弃等待时调用） */
 export function releaseHold() {
   traceEvent(`releaseHold（此前 holdReleased=${state.holdReleased}）`)
@@ -233,6 +244,35 @@ export function getStats(): HookStats {
 }
 
 /**
+ * 统计变化后的轻量通知。
+ *
+ * 用途：自动放行（扣留释放、URL 源就绪后放行）发生在网络回调里，面板
+ * 没有机会重绘，状态行会一直停在「等待…」。这里用微任务通知一次，
+ * 让面板按新的 stats 刷新，而不必轮询。
+ */
+const statsListeners = new Set<() => void>()
+
+export function onStatsChange(fn: () => void) {
+  statsListeners.add(fn)
+  return () => {
+    statsListeners.delete(fn)
+  }
+}
+
+function notifyStats() {
+  if (!statsListeners.size) return
+  queueMicrotask(() => {
+    for (const fn of statsListeners) {
+      try {
+        fn()
+      } catch (error) {
+        console.warn('[danmaku-enhance] 统计回调出错', error)
+      }
+    }
+  })
+}
+
+/**
  * 诊断快照：给面板「详情」和浏览器控制台验证用。
  *
  * 只读，不改任何状态。设计目的是让「到底有没有缓存、扣留释放了没有、
@@ -246,7 +286,6 @@ export function debugSnapshot() {
   return {
     // 开关与页面
     enabled: state.enabled,
-    dedupe: state.dedupe,
     cid: state.cid ?? null,
     // 扣留状态（白名单）
     hold: state.hold,
@@ -279,6 +318,7 @@ export function resetPageState() {
   state.loading = null
   state.expecting = false
   state.holdReleased = false
+  state.urlRestoring = false
   state.cid = undefined
   state.stats = emptyStats()
   lastRequestOid = null
@@ -309,6 +349,7 @@ function emptyStats(): HookStats {
     merged: 0,
     missed: 0,
     held: 0,
+    delivered: 0,
     lastState: '',
     hook: '',
   }
@@ -356,8 +397,33 @@ function parseSegRequest(rawUrl: string): SegRequest | undefined {
   }
 }
 
-function normalizeText(text: string) {
-  return text.replace(/[\s\u3000]+/g, '').toLowerCase()
+/**
+ * 判重用的「显示类型」分组。
+ *
+ * 这里不能用 filters 的 modeKind：它把 6（逆向滚动）也并成 scroll，那是给
+ * 过滤器的「隐藏滚动弹幕」等三类开关用的。判重比的是「这条会不会渲染在
+ * 同一块区域」，所以只把 1-3 并成一组——它们本来就是同一种滚动，而且三方
+ * 来源的 mode 一律记成 1（见 toBiliMode），不并组会让绝大多数原生滚动
+ * 弹幕都对不上。其余类型各按原值，只跟同值判重。
+ */
+function dedupeKind(mode: number) {
+  if (mode >= 1 && mode <= 3) return 1
+  return mode
+}
+
+/**
+ * 判重键：显示类型 + 文本。
+ *
+ * 文本先 trim：候选入库时已经 trim 过（见 candidatesFromComments），原生
+ * 是 protobuf 原样解出来的，两侧不统一就会因为首尾空白永远对不上。首尾
+ * 空白不是弹幕本身的差异，抹平它是对的。
+ *
+ * 除此之外一律逐字符相等——标点、全角半角、大小写、内部空白任何一处不同
+ * 都算两条不同的弹幕。去重删的是注入侧、删掉就回不来，所以这里宁可漏删，
+ * 不可误删。
+ */
+function dedupeKey(mode: number, text: string) {
+  return `${dedupeKind(mode)}|${text.trim()}`
 }
 
 function addTime(map: Map<string, number[]>, key: string, timeMs: number) {
@@ -526,43 +592,40 @@ function pickComments(
   }
 
   // ── 3. 去重：候选撞原生、以及多个来源之间互相撞 ──────────
+  //
+  // 无条件执行，没有开关：三方弹幕往往本身就包含当前视频的弹幕，不去重
+  // 就是每条都显示两遍。判定用 dedupeKey（显示类型 + trim 后的原文），
+  // 只做「确认是同一条」这种强断言，不做模糊匹配。
   const nativeTimes = new Map<string, number[]>()
   for (const entry of entries) {
     if (entry.nativeIndex < 0) continue
-    addTime(nativeTimes, normalizeText(entry.text), entry.timeMs)
+    addTime(nativeTimes, dedupeKey(entry.mode, entry.text), entry.timeMs)
   }
 
   let dupNative = 0
   let dupInjected = 0
-  if (state.dedupe) {
-    const injectedTimes = new Map<string, number[]>()
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i]
-      if (entry.nativeIndex >= 0) continue
-      const key = normalizeText(entry.text)
-      if (hasNear(nativeTimes, key, entry.timeMs, NATIVE_DEDUPE_MS)) {
-        dupNative++
-        entries.splice(i, 1)
-      }
+  const injectedTimes = new Map<string, number[]>()
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (entry.nativeIndex >= 0) continue
+    const key = dedupeKey(entry.mode, entry.text)
+    if (hasNear(nativeTimes, key, entry.timeMs, NATIVE_DEDUPE_MS)) {
+      dupNative++
+      entries.splice(i, 1)
     }
-    // 倒序删完后重排，再按时间顺序做来源间去重（先来的留下）
-    entries.sort((a, b) => a.timeMs - b.timeMs)
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i]
-      if (entry.nativeIndex >= 0) continue
-      const key = normalizeText(entry.text)
-      if (hasNear(injectedTimes, key, entry.timeMs, INJECT_DEDUPE_MS)) {
-        dupInjected++
-        entries.splice(i, 1)
-        continue
-      }
-      addTime(injectedTimes, key, entry.timeMs)
+  }
+  // 倒序删完后重排，再按时间顺序做来源间去重（先来的留下）
+  entries.sort((a, b) => a.timeMs - b.timeMs)
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (entry.nativeIndex >= 0) continue
+    const key = dedupeKey(entry.mode, entry.text)
+    if (hasNear(injectedTimes, key, entry.timeMs, INJECT_DEDUPE_MS)) {
+      dupInjected++
+      entries.splice(i, 1)
+      continue
     }
-  } else {
-    for (const entry of entries) {
-      if (entry.nativeIndex >= 0) continue
-      addTime(nativeTimes, normalizeText(entry.text), entry.timeMs)
-    }
+    addTime(injectedTimes, key, entry.timeMs)
   }
 
   // ── 4. 合并相似弹幕（原生与第三方放在同一时间线上）──────
@@ -678,6 +741,7 @@ function playbackMs() {
 /** 记录本次合并被丢弃的原因，面板上直接展示，方便一轮定位 */
 function detail(reason: string) {
   state.stats.lastDetail = reason
+  notifyStats()
   return null
 }
 
@@ -786,6 +850,7 @@ function buildInjections(
   state.stats.lastDetail = result.injected
     ? `本段注入 ${result.injected} 条${touches ? `，${touches}` : ''}`
     : `本段未注入${touches ? `，只做了${touches}` : ''}`
+  notifyStats()
   return result.bytes
 }
 
@@ -876,7 +941,16 @@ function countRequest(request: SegRequest | undefined) {
   // 首帧（lastRequestOid 还是 null）不算换集，否则会把首段统计抹掉。
   const switched = !!oid && oid !== lastRequestOid
   if (switched) {
-    if (lastRequestOid !== null) resetSegmentStats()
+    if (lastRequestOid !== null) {
+      resetSegmentStats()
+      // 新集首段会立刻看 state.comments / state.cid：面板要等一次网络往返
+      // 才反查到新 cid 并重新匹配，这段时间里旧候选会让首段提前放行，
+      // 而 buildInjections 又会因为 cid 不匹配把它整段丢掉（连 missed
+      // 都不计）。这里同步清掉候选并预登记 expecting，把首段留住。
+      state.comments = null
+      state.cid = oid!
+      if (state.enabled) state.expecting = true
+    }
     lastRequestOid = oid!
   }
   state.stats.requests++
@@ -1124,20 +1198,35 @@ async function waitForLoading() {
   // 真正「有候选可用」的判据是 length > 0。空数组代表「弹弹play 这条路
   // 已经走到头，但结果为空」，此时该继续扣住，等 URL 来源出结果。
   const commentsReady = () => !!state.comments && state.comments.length > 0
-  if (commentsReady()) return
+  // 弹弹play 这一路已经确认过（匹配失败 = null 不算），且 URL 源已经有条目：
+  // 一样算「有候选」，可以直接放行。白名单未匹配时 comments 仍是 null，
+  // 继续扣留。
+  const urlItemsReady = () => state.comments !== null && collectItems().length > 0
+  // URL 来源还没恢复完 / 还在拉：普通页面值得多等一会儿，否则首段
+  // 会在 URL 弹幕到位之前就被取走并缓存。
+  const urlPending = () => state.urlRestoring || hasLoadingUrlSource()
 
-  const hold = state.hold
-  if (hold) state.stats.held++
+  if (commentsReady() || urlItemsReady()) return
+
+  // 注意：hold 不能在入口快照。白名单判定（syncForced）可能比首段请求
+  // 晚到几十毫秒，快照成 false 就再也切不进扣留了。
+  let countedHold = false
   traceEvent(
-    `waitForLoading 进入 hold=${hold} released=${state.holdReleased}` +
+    `waitForLoading 进入 hold=${state.hold} released=${state.holdReleased}` +
       ` expecting=${state.expecting} loading=${state.loading !== null}` +
       ` comments=${state.comments ? state.comments.length : 'null'}`
   )
   const deadline = Date.now() + LOAD_WAIT_MS
 
   while (true) {
-    if (commentsReady()) {
-      traceEvent('waitForLoading 退出：comments 有候选')
+    const hold = state.hold
+    if (hold && !countedHold) {
+      countedHold = true
+      state.stats.held++
+    }
+
+    if (commentsReady() || urlItemsReady()) {
+      traceEvent('waitForLoading 退出：已有候选')
       return
     }
 
@@ -1180,10 +1269,15 @@ async function waitForLoading() {
 
     // 判据是「有匹配在路上」或者「马上会有一次匹配」：
     // loading 在跑就等它，只有 expecting 就先小睡再取一次。
-    // 两者都没有 = 这次页面压根不打算匹配，立刻放行。
+    // 两者都没有时，如果 URL 源还在恢复/拉取，也再等等它。
     const loading = state.loading
     if (!loading) {
       if (!state.expecting) {
+        if (urlPending()) {
+          traceEvent('waitForLoading 等待 URL 源')
+          await sleep(50)
+          continue
+        }
         traceEvent('waitForLoading 退出：无 loading 也无 expecting')
         return
       }
@@ -1195,15 +1289,15 @@ async function waitForLoading() {
       () => undefined
     )
     // 这一轮匹配已经结束却没有候选：
-    // - `null` = 没匹配上，继续等也没意义；
-    // - `[]` = 弹弹play 明确说这集没有弹幕。若此时 URL 来源还在拉，值得
-    //   再等一轮（它可能马上就绪）；完全没有 URL 来源时才放弃等待。
-    if (!state.comments) {
-      traceEvent('waitForLoading 退出：匹配结束但无 comments')
-      return
-    }
-    if (state.comments.length === 0 && !hasAnyUrlSource()) {
-      traceEvent('waitForLoading 退出：该集无弹幕且无 URL 源')
+    // - `null` = 没匹配上。若 URL 源还在恢复/拉取，再等等；否则收手。
+    // - `[]` = 弹弹play 明确说这集没有弹幕。同理，URL 源还在拉就继续等。
+    if (!state.comments || state.comments.length === 0) {
+      if (urlPending()) {
+        traceEvent('waitForLoading 等待 URL 源（匹配已结束）')
+        await sleep(50)
+        continue
+      }
+      traceEvent('waitForLoading 退出：匹配结束但无候选')
       return
     }
   }
@@ -1370,7 +1464,8 @@ function patchXHR(target?: any): boolean {
       } catch (error) {
         // 忽略
       }
-      return
+      // 挂完自己的标记继续转发：播放器自己的 abort 监听也要照常注册，
+      // 否则它以为请求被取消了却收不到事件（早先这里 return 掉了）
     }
     return originalAddEventListener.call(this, name, cb, options)
   }
@@ -1433,6 +1528,23 @@ function patchXHR(target?: any): boolean {
       // 字节已经到手，可以安心等匹配结果——播放器不拿到回调就不会走
       await waitForLoading()
 
+      // 等待期间播放器可能已经取消这次请求（切集、销毁播放器）；
+      // 这时再回填响应会把字节塞进一个已经废弃的 XHR。
+      if (xhr.__kdAborted) {
+        state.stats.lastDetail = '接管期间播放器取消了请求'
+        return
+      }
+
+      // 等待期间用户把开关关掉了：按原样放行，别做任何合并
+      if (!state.enabled) {
+        state.stats.lastDetail = '等待结束时开关已关闭，原样放行'
+        writeResponse(xhr, bytes, url)
+        state.stats.reads++
+        state.stats.delivered++
+        fireCallbacks(xhr, callbacks)
+        return
+      }
+
       let merged = bytes
       try {
         const injected = buildInjections(request, bytes)
@@ -1443,7 +1555,9 @@ function patchXHR(target?: any): boolean {
 
       writeResponse(xhr, merged, url)
       state.stats.reads++
+      state.stats.delivered++
       fireCallbacks(xhr, callbacks)
+      notifyStats()
     })()
   }
 
@@ -1489,6 +1603,8 @@ function patchFetch(target: any) {
       const response = await originalFetch.call(this, input, init)
       if (!state.enabled) {
         state.stats.lastDetail = '响应返回时开关已关闭'
+        state.stats.delivered++
+        notifyStats()
         return response
       }
 
@@ -1497,6 +1613,8 @@ function patchFetch(target: any) {
       if (response.status === 304) {
         state.stats.reads++
         const merged = buildInjections(ctx, new Uint8Array(0))
+        state.stats.delivered++
+        notifyStats()
         if (!merged) return response
         return new ResponseCtor(toArrayBuffer(merged), {
           status: 200,
@@ -1507,6 +1625,8 @@ function patchFetch(target: any) {
 
       if (!response.ok) {
         state.stats.lastDetail = `fetch 响应状态 ${response.status}`
+        state.stats.delivered++
+        notifyStats()
         return response
       }
 
@@ -1514,6 +1634,8 @@ function patchFetch(target: any) {
       try {
         const bytes = new Uint8Array(await response.clone().arrayBuffer())
         const merged = buildInjections(ctx, bytes)
+        state.stats.delivered++
+        notifyStats()
         if (!merged) return response
 
         const headers = new Headers(response.headers)
@@ -1529,6 +1651,8 @@ function patchFetch(target: any) {
         const msg = errorMessage(error)
         state.stats.lastDetail = `合并 fetch 弹幕异常：${msg}`
         console.warn('[danmaku-enhance] 合并 fetch 弹幕失败', error)
+        state.stats.delivered++
+        notifyStats()
         return response
       }
     })()
