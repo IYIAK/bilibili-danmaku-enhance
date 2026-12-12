@@ -330,18 +330,34 @@ function homePage() {
 }
 
 // ── 更新日志 ────────────────────────────────────────────
+/**
+ * 更新日志里的行内标记：`**重点**` → `<strong>`，其余内容照常转义。
+ *
+ * 先按 `**` 切成奇偶段：偶数段是普通文本、奇数段是加粗内容，各自转义。
+ * 这样标记本身不可能被注入标签——转义发生在切分之后。
+ */
+function richText(s) {
+  return String(s)
+    .split('**')
+    .map((part, i) => (i % 2 ? `<strong>${esc(part)}</strong>` : esc(part)))
+    .join('')
+}
+
 function changelogPage() {
   const releases = RELEASES.map((release) => {
-    const groups = release.groups
-      .map(
-        (group) => `<div class="group">
+    // groups 可以为空（条目少时只写一句 summary 更好读），此时不渲染分组区
+    const groups = release.groups.length
+      ? release.groups
+          .map(
+            (group) => `<div class="group">
             <span class="group-name">${esc(group.name)}</span>
             <ul>
-              ${group.items.map((item) => `<li>${esc(item)}</li>`).join('\n              ')}
+              ${group.items.map((item) => `<li>${richText(item)}</li>`).join('\n              ')}
             </ul>
           </div>`
-      )
-      .join('\n          ')
+          )
+          .join('\n          ')
+      : ''
 
     return `<article class="release${release.latest ? ' is-latest' : ''}">
         <div class="release-card">
@@ -350,7 +366,7 @@ function changelogPage() {
             ${release.latest ? '<span class="badge">最新</span>' : ''}
             <span class="date">${esc(release.date)}</span>
           </div>
-          <p class="release-summary">${esc(release.summary)}</p>
+          <p class="release-summary">${richText(release.summary)}</p>
           ${groups}
         </div>
       </article>`
