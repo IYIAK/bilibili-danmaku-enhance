@@ -1431,7 +1431,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       ...(stats.delivered ? [`交付 ${stats.delivered} 段`] : []),
       ...(stats.held ? [`扣住 ${stats.held} 段`] : []),
       `过滤 ${stats.filtered} 条／合并重复 ${stats.merged} 条` +
-        (stats.droppedNative ? `／密度裁剪 ${stats.droppedNative} 条` : ''),
+        (stats.droppedNative ? `／密度裁剪 ${stats.droppedNative} 条` : '') +
+        (stats.mergeMs ? `／本段合并 ${stats.mergeMs.toFixed(0)} ms` : ''),
       `段 ${stats.lastSeg ?? '-'}／合至 ${stats.lastMergedSeg ?? '-'}`,
     ]
     let line = parts.join(' · ')

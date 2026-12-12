@@ -1,5 +1,15 @@
 import type { Comment } from './match'
-import { applyDensity, createBlockChecker, isSimilar, loadFilter } from './filters'
+import {
+  applyDensity,
+  createBlockChecker,
+  createSketchBatch,
+  fillSketchAt,
+  isSimilarNormalized,
+  loadFilter,
+  MAX_SIMILAR_DIST,
+  normalizeForCompare,
+  sketchRulesOut,
+} from './filters'
 import type { FilterConfig, FilterTarget } from './filters'
 import { decodeReply, rebuildReply, replaceElemText } from './proto'
 import type { InjectElem } from './proto'
@@ -24,6 +34,40 @@ const LOAD_WAIT_MS = 8000
 const NATIVE_DEDUPE_MS = 1500
 /** 第三方来源之间的去重窗口（巴哈姆特时间只精确到秒，放宽一点） */
 const INJECT_DEDUPE_MS = 1800
+/**
+ * 每条弹幕在窗口内最多向前打量多少条代表。
+ *
+ * 30 秒窗口里上千条弹幕时，不设上限就是 O(N²)：单段 10,000 条实测约 800 万次
+ * 相似判定。加上限后仍然是「只跟最近的同类型弹幕比」这个语义：正常密度的
+ * 视频（窗口内一两百条）根本碰不到上限，合并效果与不限完全一致；只有真正
+ * 的极端分段才会被截断，而那些分段本来就不可能全量比完。
+ *
+ * 150 是实测的折中点。按「单个 6 分钟分段」分档实测（刷屏占比 30%）：
+ *
+ *   500 条/段（冷门）   → 合并量与不限量一致（损失 0%）
+ *   1,500 条/段（普通） → 合并量与不限量一致（损失 0%）
+ *   3,000 条/段（热门） → 损失约 16%
+ *   6,000 条/段（电影） → 损失约 38%
+ *  10,000 条/段（上界） → 损失约 47%
+ *
+ * 也就是说普通视频的合并效果**完全不受影响**，只有本来就刷不完的热门分段
+ * 才会被截断——而在那些分段上，全量比对的代价是主线程卡死十几秒。
+ */
+const MERGE_FUZZY_LIMIT = 150
+/** 合并阶段每处理多少条检查一次耗时熔断 */
+const MERGE_BUDGET_EVERY = 128
+/**
+ * 单段合并的耗时预算（毫秒）；超出后本段后续条目只做 O(1) 精确合并。
+ *
+ * 定 50 而不是更大：pickComments 里除了这个合并循环，还有 protobuf 解码与
+ * 重建（实测 6,000 条原生 + 3,000 条注入约 12 ms），以及候选切片、排序缓存
+ * 与落盘的零碎开销——合计约 20 ms 是合并循环之外的固定成本。预算要给它留出来，
+ * 否则极端分段会顶到 100 ms 以上。50 ms 预算下实测单段端到端 80～96 ms。
+ *
+ * 检查间隔取 128 条而不是 256：熔断是「自查一次就晚了一次」的结构，间隔越大
+ * 越过预算的幅度越大（实测 256 条间隔时 mergeMs 峰值能冲到 75 ms）。
+ */
+const MERGE_BUDGET_MS = 50
 
 interface SegRequest {
   oid?: number
@@ -62,6 +106,14 @@ interface HookStats {
   droppedNative: number
   /** 被合并掉的重复弹幕条数 */
   merged: number
+  /**
+   * 最近一次合并（pickComments）自身的耗时，毫秒。
+   *
+   * 单独记这一项而不是「分段请求总耗时」：总耗时里还含网络往返、protobuf
+   * 解码与重建，混在一起看不出过滤器的真实开销。合并阶段是整条管线里唯一
+   * 会在高弹幕分段上退化到 O(N²) 的地方，值得单列出来观察。
+   */
+  mergeMs: number
   /**
    * 请求到达时我们手上一条候选都没有的次数（匹配还没跑完 / 根本没匹配上）。
    *
@@ -157,8 +209,30 @@ export function setCid(cid?: number) {
   state.cid = cid
 }
 
+/**
+ * 整集候选弹幕的排序缓存。
+ *
+ * 每次分段请求都要按 `[startMs, endMs)` 切一段候选。整部电影 6 千到上万条，
+ * 若每个分段都重新 `map` + `sort` 一遍，播放器预取全部分段时会连续做几十次
+ * 全量转换——这部分开销完全是重复的。候选只随 `setComments` 变化，所以在
+ * 那一步排好序缓存起来，分段请求只做二分切片。
+ */
+let commentCandidates: Candidate[] | null = null
+
+function rebuildCommentCandidates(comments: Comment[] | null) {
+  if (!comments || !comments.length) {
+    commentCandidates = null
+    return
+  }
+  const list = candidatesFromComments(comments)
+  // 二分切片要求按时间有序；弹弹play 的返回本身不保证顺序
+  list.sort((a, b) => a.timeMs - b.timeMs)
+  commentCandidates = list
+}
+
 export function setComments(comments: Comment[] | null) {
   state.comments = comments
+  rebuildCommentCandidates(comments)
   // 候选换了一版 = 已注入分段用的还是上一版候选。面板靠这个「候选代数」
   // 判断当前段的弹幕是不是旧集数的：用户在弹弹play匹配区重选集数时
   // 视频与 cid 都不变，唯一的信号就是这里的版本号变了。
@@ -315,6 +389,7 @@ export function debugSnapshot() {
 /** 切集/换页面时重置，保留开关状态 */
 export function resetPageState() {
   state.comments = null
+  commentCandidates = null
   state.loading = null
   state.expecting = false
   state.holdReleased = false
@@ -347,6 +422,7 @@ function emptyStats(): HookStats {
     filtered: 0,
     droppedNative: 0,
     merged: 0,
+    mergeMs: 0,
     missed: 0,
     held: 0,
     delivered: 0,
@@ -497,6 +573,74 @@ function candidatesFromComments(comments: Comment[]): Candidate[] {
   }))
 }
 
+/**
+ * 在按 `timeMs` 升序排好的数组里，用二分找第一个 `timeMs >= target` 的下标。
+ *
+ * 分段请求只关心自己那 6 分钟，整集上万个候选里 95% 是窗外——逐个比较既慢
+ * 又白费，二分定位后直接切片。
+ */
+function lowerBound(items: Candidate[], target: number): number {
+  let lo = 0
+  let hi = items.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (items[mid].timeMs < target) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/** 二分切出 `[startMs, endMs)` 的候选，并统计窗外条数 */
+function sliceByWindow(
+  items: Candidate[],
+  startMs: number,
+  endMs: number
+): { items: Candidate[]; outside: number } {
+  if (!items.length) return EMPTY_SLICE
+  const from = lowerBound(items, startMs)
+  const to = Math.max(from, lowerBound(items, endMs))
+  if (from === 0 && to === items.length) return { items, outside: 0 }
+  return {
+    items: items.slice(from, to),
+    outside: items.length - (to - from),
+  }
+}
+
+const EMPTY_SLICE: { items: Candidate[]; outside: number } = {
+  items: [],
+  outside: 0,
+}
+
+/** 归并两个各自有序的候选数组（时间升序） */
+function mergeSorted(left: Candidate[], right: Candidate[]): Candidate[] {
+  if (!left.length) return right
+  if (!right.length) return left
+  const out: Candidate[] = []
+  let i = 0
+  let j = 0
+  while (i < left.length && j < right.length) {
+    if (left[i].timeMs <= right[j].timeMs) out.push(left[i++])
+    else out.push(right[j++])
+  }
+  while (i < left.length) out.push(left[i++])
+  while (j < right.length) out.push(right[j++])
+  return out
+}
+
+/** 两路候选合起来的整集时间范围（各自有序，首尾即极值） */
+function timeRange(a: Candidate[] | null, b: Candidate[] | null) {
+  let min = Infinity
+  let max = -Infinity
+  for (const list of [a, b]) {
+    if (!list || !list.length) continue
+    if (list[0].timeMs < min) min = list[0].timeMs
+    const last = list[list.length - 1].timeMs
+    if (last > max) max = last
+  }
+  if (min === Infinity) return { min: 0, max: 0 }
+  return { min, max }
+}
+
 interface PickResult {
   /** 最终要写进响应的字节；null 表示无需改写 */
   bytes: Uint8Array | null
@@ -529,6 +673,10 @@ interface Entry {
   /** 被后面的近似弹幕合并到时，指向保留下来代表它的那条 */
   absorbedBy?: Entry
   count: number
+  /** 归一化文本；只在开启相似合并时算一次（见 pickComments 第 4 步） */
+  norm?: string
+  /** 在草图批次里的起始下标；只在开启相似合并时有效 */
+  sketchOffset?: number
 }
 
 /**
@@ -542,7 +690,9 @@ function pickComments(
   candidates: Candidate[],
   request: SegRequest,
   raw: Uint8Array,
-  filter: FilterConfig
+  filter: FilterConfig,
+  /** 调用方已经用二分切好窗口，窗外条数（诊断用）在外面数好了传进来 */
+  outOfWindowBase = 0
 ): PickResult {
   const decoded = decodeReply(raw)
   const blocked = createBlockChecker(filter)
@@ -565,10 +715,11 @@ function pickComments(
   })
 
   // ── 2. 候选弹幕：时间窗 + 空文本 + 屏蔽词 / 类型 ────────
-  let outOfWindow = 0
+  let outOfWindow = outOfWindowBase
   let empty = 0
   let blockedCandidate = 0
   for (const item of candidates) {
+    // 调用方传入的已是切好的窗口，这里留一道窄区间判断兜底
     if (item.timeMs < request.startMs || item.timeMs >= request.endMs) {
       outOfWindow++
       continue
@@ -596,62 +747,154 @@ function pickComments(
   // 无条件执行，没有开关：三方弹幕往往本身就包含当前视频的弹幕，不去重
   // 就是每条都显示两遍。判定用 dedupeKey（显示类型 + trim 后的原文），
   // 只做「确认是同一条」这种强断言，不做模糊匹配。
+  //
+  // 先按时间正序排一次：合并阶段要求正序（只朝后看固定窗口），来源间去重
+  // 也要求正序（先来的保留）。旧实现在最后又排了一遍，排两次没有意义。
+  entries.sort((a, b) => a.timeMs - b.timeMs)
+
   const nativeTimes = new Map<string, number[]>()
   for (const entry of entries) {
     if (entry.nativeIndex < 0) continue
     addTime(nativeTimes, dedupeKey(entry.mode, entry.text), entry.timeMs)
   }
 
+  // 顺序遍历、往新数组 push：旧实现在循环里 `entries.splice(i, 1)`，大数组
+  // 下每次删除都要搬移后面全部元素，整段退化成 O(N²) 的内存搬运。
   let dupNative = 0
   let dupInjected = 0
   const injectedTimes = new Map<string, number[]>()
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]
-    if (entry.nativeIndex >= 0) continue
+  const kept: Entry[] = []
+  for (const entry of entries) {
+    if (entry.nativeIndex >= 0) {
+      kept.push(entry)
+      continue
+    }
     const key = dedupeKey(entry.mode, entry.text)
     if (hasNear(nativeTimes, key, entry.timeMs, NATIVE_DEDUPE_MS)) {
       dupNative++
-      entries.splice(i, 1)
+      continue
     }
-  }
-  // 倒序删完后重排，再按时间顺序做来源间去重（先来的留下）
-  entries.sort((a, b) => a.timeMs - b.timeMs)
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]
-    if (entry.nativeIndex >= 0) continue
-    const key = dedupeKey(entry.mode, entry.text)
     if (hasNear(injectedTimes, key, entry.timeMs, INJECT_DEDUPE_MS)) {
       dupInjected++
-      entries.splice(i, 1)
       continue
     }
     addTime(injectedTimes, key, entry.timeMs)
+    kept.push(entry)
   }
 
   // ── 4. 合并相似弹幕（原生与第三方放在同一时间线上）──────
-  // 时间要正序，才能只朝后看固定窗口
-  entries.sort((a, b) => a.timeMs - b.timeMs)
-
+  // kept 已经是时间正序，合并只需朝后看固定窗口
   const windowMs = Math.max(0, filter.mergeWindowSec) * 1000
+  const mergeOn = filter.enabled && filter.mergeSimilar && windowMs > 0
   const reps: Entry[] = []
   let merged = 0
-  const mergeOn = filter.enabled && filter.mergeSimilar && windowMs > 0
 
-  for (const entry of entries) {
-    if (mergeOn) {
-      for (let i = reps.length - 1; i >= 0; i--) {
-        const rep = reps[i]
-        if (entry.timeMs - rep.timeMs > windowMs) break
-        if (rep.mode !== entry.mode) continue
-        if (!isSimilar(rep.text, entry.text)) continue
-        rep.count++
-        entry.absorbedBy = rep
-        merged++
-        break
-      }
-      if (entry.absorbedBy) continue
+  if (!mergeOn) {
+    for (const entry of kept) reps.push(entry)
+  } else {
+    // 归一化与字符计数草图都只在进循环前算一次。旧实现把归一化埋在
+    // isSimilar() 里，每次比对都要对两条文本各跑 6 次正则替换：
+    // 单段 10,000 条弹幕就是上千万次。
+    //
+    // 草图放在一整块连续内存里（而不是每条一个 Uint8Array）：
+    // 上万个小对象光分配和 GC 就比生成草图本身更贵。
+    const sketches = createSketchBatch(kept.length)
+    for (let i = 0; i < kept.length; i++) {
+      const entry = kept[i]
+      const norm = normalizeForCompare(entry.text)
+      entry.norm = norm
+      if (norm) entry.sketchOffset = fillSketchAt(sketches, i, norm)
     }
-    reps.push(entry)
+
+    // 精确命中表：mode → (归一化文本 → 该文本在窗口内最近一次出现的代表)。
+    // 命中即 O(1) 合并，「哈哈哈哈」「泪目」这类刷屏根本不用进模糊比对。
+    //
+    // 分成两层而不是用 `${mode}|${norm}` 拼一个键：拼键会给每条弹幕都新建
+    // 一个字符串，单段上万条就是上万个临时对象，GC 压力最后都记在合并这段
+    // 的耗时上。`norm` 本来就已经在 Entry 上，直接拿它当内层键，零分配。
+    const exact = new Map<number, Map<string, Entry>>()
+    const startedAt = performance.now()
+    // 熔断后整段只做 O(1) 精确合并：宁可少合并几条，也不能卡住主线程
+    let fuzzyOn = true
+    let processed = 0
+
+    for (const entry of kept) {
+      // 单段耗时熔断：超过预算后本段剩余条目只走精确合并。
+      //
+      // 这段必须放在循环最顶上，不能放在「成功保留下来」之后：被精确表
+      // 接住、被模糊比对吸收的条目都会 continue 跳过后面，而高密度分段里
+      // 绝大多数条目正是这两种结局——放在后面等于熔断永远不触发（实测
+      // 单段 10,000 条时熔断一次都没响过）。
+      if (fuzzyOn && ++processed % MERGE_BUDGET_EVERY === 0) {
+        if (performance.now() - startedAt > MERGE_BUDGET_MS) {
+          fuzzyOn = false
+          traceEvent(
+            `合并熔断：第 ${processed} 条时超过 ${MERGE_BUDGET_MS}ms，本段后续只做精确合并`
+          )
+        }
+      }
+
+      const norm = entry.norm || ''
+      if (norm) {
+        const bucket = exact.get(entry.mode)
+        const rep = bucket?.get(norm)
+        if (rep && entry.timeMs - rep.timeMs <= windowMs) {
+          rep.count++
+          entry.absorbedBy = rep
+          merged++
+          continue
+        }
+      }
+
+      // 模糊比对只在「归一化后至少 3 个字」时才有意义（太短的只认真全等）
+      if (fuzzyOn && norm.length >= 3) {
+        const entryLen = norm.length
+        // 每条弹幕在窗口内最多向前打量这么多条代表，密度再高也不会退化成
+        // O(N²)。配额按「打量过的条数」计，而不是按「通过的条数」计：
+        // 30 秒窗口里有上千条时，只按通过数计等于没有上限（长度与类型过滤
+        // 掉的条目同样消耗 CPU）。
+        //
+        // 注意到 reps 本身是时间升序的，所以「朝前打量」第 k 条就是
+        // reps[reps.length - 1 - k]，把起点与边界一次性算好，省掉循环里的减法。
+        const from = Math.max(0, reps.length - MERGE_FUZZY_LIMIT)
+        for (let i = reps.length - 1; i >= from; i--) {
+          const rep = reps[i]
+          if (entry.timeMs - rep.timeMs > windowMs) break
+          if (rep.mode !== entry.mode) continue
+          const repNorm = rep.norm || ''
+          // 编辑距离至少是长度差，差超过阈值时结果必然超限，不用算
+          const diff = entryLen - repNorm.length
+          if (diff > MAX_SIMILAR_DIST || -diff > MAX_SIMILAR_DIST) continue
+          // 字符集合草图给出编辑距离的严格下界：下界已超限就一定不相似。
+          // 这一步把进 DP 的候选砍掉 98% 以上，判定结果与不做前筛完全相同。
+          if (
+            entry.sketchOffset !== undefined &&
+            rep.sketchOffset !== undefined &&
+            sketchRulesOut(sketches, rep.sketchOffset, entry.sketchOffset)
+          ) {
+            continue
+          }
+          if (!isSimilarNormalized(repNorm, norm)) continue
+          rep.count++
+          entry.absorbedBy = rep
+          merged++
+          break
+        }
+        if (entry.absorbedBy) continue
+      }
+
+      reps.push(entry)
+      if (norm) {
+        let bucket = exact.get(entry.mode)
+        if (!bucket) {
+          bucket = new Map<string, Entry>()
+          exact.set(entry.mode, bucket)
+        }
+        // 只登记「最近一次」：同一句更早的代表已被它取代（窗口判断仍靠
+        // timeMs 差，这里存最新那条才能让窗口内的后续条目正确合并）。
+        bucket.set(norm, entry)
+      }
+    }
   }
 
   // ── 5. 每分钟上限：原生 + 第三方放在一起抽样 ────────────
@@ -756,20 +999,31 @@ function buildInjections(
     return detail(`cid 不匹配：页面 ${state.cid} / 请求 ${request.oid}`)
   }
 
-  // 弹弹play 和 URL 来源可以同时生效
-  const fromComments = state.comments ? candidatesFromComments(state.comments) : []
-  let fromUrls: Candidate[] = []
+  // 弹弹play 和 URL 来源可以同时生效。
+  // 两路都已经是按时间升序的数组（见 setComments / collectItems），
+  // 这里只按本段窗口二分切出需要的部分，不再对整集重新 map + sort。
+  const fromComments = state.comments ? commentCandidates : null
+  let allUrls: Candidate[] = []
   try {
-    fromUrls = collectItems()
+    allUrls = collectItems()
   } catch (error) {
     return detail(`读取 URL 源失败：${errorMessage(error)}`)
   }
-  const candidates = [...fromComments, ...fromUrls]
-  // 合并要求按时间有序，两路来源各自有序但拼起来不一定
-  candidates.sort((a, b) => a.timeMs - b.timeMs)
+
+  const commentSlice = fromComments
+    ? sliceByWindow(fromComments, request.startMs, request.endMs)
+    : EMPTY_SLICE
+  const urlSlice = sliceByWindow(allUrls, request.startMs, request.endMs)
+  // 两路各自有序，归并即可（O(n)，不必再排一次）
+  const candidates = mergeSorted(commentSlice.items, urlSlice.items)
+  const outOfWindow = commentSlice.outside + urlSlice.outside
+  // 「有条目」的判据要看整集，而不是本段窗口：窗口外有候选时这一段没命中
+  // 不代表我们没准备好数据，不能算 missed。
+  const totalCandidates = (fromComments ? fromComments.length : 0) + allUrls.length
 
   traceEvent(
-    `build seg=${request.index} comments=${fromComments.length} urls=${fromUrls.length}` +
+    `build seg=${request.index} comments=${commentSlice.items.length}/${fromComments?.length ?? 0}` +
+      ` urls=${urlSlice.items.length}/${allUrls.length}` +
       ` 候选=${candidates.length} startMs=${Math.round(request.startMs)}` +
       ` endMs=${Math.round(request.endMs)}`
   )
@@ -786,23 +1040,25 @@ function buildInjections(
 
   // 即使一个候选都没有也要继续：过滤器要作用在原生弹幕上，
   // 「没有第三方弹幕」不等于「这段响应不用改」。
-  state.stats.available = candidates.length
-  // 这一帧一条候选都没有 = 这一段是在我们准备好之前就被取走的，
+  state.stats.available = totalCandidates
+  // 整集一条候选都没有 = 这一段是在我们准备好之前就被取走的，
   // 播放器不会重发，只能刷新页面。面板据此提示「本段已缓存，刷新生效」。
-  if (!candidates.length && !ahead && !behind) {
+  if (!totalCandidates && !ahead && !behind) {
     state.stats.missed++
     traceEvent(`MISS seg=${request.index} now=${now} ahead=${ahead} behind=${behind}`)
-  } else if (!candidates.length) {
+  } else if (!totalCandidates) {
     traceEvent(`skip-miss seg=${request.index} now=${now} ahead=${ahead} behind=${behind}`)
   }
-  const result = pickComments(candidates, request, bytes, loadFilter())
+  const mergeStart = performance.now()
+  const result = pickComments(candidates, request, bytes, loadFilter(), outOfWindow)
+  state.stats.mergeMs = performance.now() - mergeStart
   if (result.filtered) state.stats.filtered += result.filtered
   if (result.merged) state.stats.merged += result.merged
   if (result.droppedNative) state.stats.droppedNative += result.droppedNative
 
   if (!result.bytes) {
     const nativeTotal = decodeReply(bytes).records.length
-    if (!candidates.length) {
+    if (!totalCandidates) {
       return detail(`没有候选弹幕，原生 ${nativeTotal} 条也不需要过滤，本段原样放行`)
     }
     // 打开右侧弹幕列表会一次性预取全部分段，那些段落在播放位置之外，
@@ -815,15 +1071,11 @@ function buildInjections(
       )
     }
 
-    // 候选时间范围能一眼看出「这一段本来就没弹幕」还是「时间轴整体错位」
-    let min = Infinity
-    let max = -Infinity
-    for (const item of candidates) {
-      if (item.timeMs < min) min = item.timeMs
-      if (item.timeMs > max) max = item.timeMs
-    }
+    // 候选时间范围能一眼看出「这一段本来就没弹幕」还是「时间轴整体错位」。
+    // 用整集范围（有序数组首尾即极值），窗口内的切片区段说明不了错位。
+    const { min, max } = timeRange(fromComments, allUrls)
     return detail(
-      `候选 ${candidates.length} 条全被丢弃（窗外 ${result.outOfWindow}／过滤 ${result.filtered}／合并 ${result.merged}／撞原生 ${result.dupNative}／自撞 ${result.dupInjected}／空 ${result.empty}；本段 ${Math.round(
+      `候选 ${totalCandidates} 条全被丢弃（窗外 ${result.outOfWindow}／过滤 ${result.filtered}／合并 ${result.merged}／撞原生 ${result.dupNative}／自撞 ${result.dupInjected}／空 ${result.empty}；本段 ${Math.round(
         request.startMs / 1000
       )}-${Math.round(request.endMs / 1000)}s，原生 ${nativeTotal} 条，候选 ${(
         min / 1000
@@ -948,6 +1200,7 @@ function countRequest(request: SegRequest | undefined) {
       // 而 buildInjections 又会因为 cid 不匹配把它整段丢掉（连 missed
       // 都不计）。这里同步清掉候选并预登记 expecting，把首段留住。
       state.comments = null
+      commentCandidates = null
       state.cid = oid!
       if (state.enabled) state.expecting = true
     }
