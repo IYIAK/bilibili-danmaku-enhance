@@ -7,6 +7,8 @@ const SOURCES_KEY = 'bilibili-danmaku-sources-v3'
 const OFFSET_KEY = 'bilibili-danmaku-offset-v2'
 /** UP 主白名单：这些作者的视频走「强制匹配」，匹配不出来就先别播 */
 const WHITELIST_KEY = 'bilibili-danmaku-whitelist-v1'
+/** 是否已向新用户展示过「普通视频默认跳过自动匹配」的轻提示 */
+const ONBOARDED_KEY = 'bilibili-danmaku-onboarded-v1'
 
 export interface BiliConfig {
   /** 总开关：关闭后不注入弹幕 */
@@ -117,4 +119,12 @@ export function loadWhitelist(): WhitelistEntry[] {
 
 export function saveWhitelist(list: WhitelistEntry[]) {
   gm.setItem(WHITELIST_KEY, list)
+}
+
+export function loadOnboarded(): boolean {
+  return gm.getItem<boolean>(ONBOARDED_KEY, false) === true
+}
+
+export function saveOnboarded(value = true) {
+  gm.setItem(ONBOARDED_KEY, value)
 }

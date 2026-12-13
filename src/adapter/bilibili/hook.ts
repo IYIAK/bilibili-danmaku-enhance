@@ -96,6 +96,8 @@ interface HookStats {
   lastDetail: string
   /** 最近一次处理的分段序号（null 表示没有序号） */
   lastSeg: number | null
+  /** 最近一次处理的分段秒数区间（如 0-120s），ps/pe 请求没有段号时也能看清窗口 */
+  lastWindow: string
   /** 最近一次真正合并成功的分段序号 */
   lastMergedSeg: number | null
   /** 当前来源总共可用的弹幕条数（不受分段窗口限制） */
@@ -417,6 +419,7 @@ function emptyStats(): HookStats {
     injected: 0,
     lastDetail: '',
     lastSeg: null,
+    lastWindow: '',
     lastMergedSeg: null,
     available: 0,
     filtered: 0,
@@ -993,6 +996,7 @@ function buildInjections(
   bytes: Uint8Array
 ): Uint8Array | null {
   state.stats.lastSeg = request.index ?? null
+  state.stats.lastWindow = `${Math.round(request.startMs / 1000)}-${Math.round(request.endMs / 1000)}s`
   if (!state.enabled) return detail('开关未开启')
   // 请求的 cid 和当前页面不一致（比如预加载下一集）时不合并
   if (state.cid && request.oid && state.cid !== request.oid) {
@@ -1096,6 +1100,7 @@ function buildInjections(
     result.droppedNative ? `密度裁剪原生 ${result.droppedNative}` : '',
     result.filtered ? `过滤 ${result.filtered}` : '',
     result.merged ? `合并 ${result.merged}` : '',
+    result.dupNative ? `原生去重 ${result.dupNative}` : '',
   ]
     .filter(Boolean)
     .join('，')

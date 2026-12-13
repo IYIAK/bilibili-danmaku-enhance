@@ -49,7 +49,7 @@ import {
 import type { AnimeItem, EpisodeItem } from './match'
 import { loadFilter, saveFilter } from './filters'
 import type { FilterConfig } from './filters'
-import { loadConfig, loadWhitelist, saveConfig, saveWhitelist } from './store'
+import { loadConfig, loadOnboarded, loadSources, loadWhitelist, saveConfig, saveOnboarded, saveWhitelist } from './store'
 import type { BiliConfig, WhitelistEntry } from './store'
 import {
   addSource,
@@ -64,6 +64,7 @@ import {
   subscribe,
 } from './sources/state'
 import type { UrlSourceEntry } from './sources/state'
+import { findSource } from './sources/index'
 import { clearToast, disposeToast, showToast } from './toast'
 import { errorMessage } from './error'
 import { mountOverlay, onFullscreenChange } from './overlay'
@@ -248,7 +249,10 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   versionText.title = '当前运行的脚本版本，用来确认装的是不是最新的'
   const closeBtn = el('button', `${ROOT_CLASS}__close`, '×')
   closeBtn.title = '收起'
-  header.append(titleText, versionText, closeBtn)
+  const debugToggle = el('button', `${ROOT_CLASS}__debug-toggle`, '日志')
+  debugToggle.type = 'button'
+  debugToggle.title = '展开或收起运行日志'
+  header.append(titleText, versionText, debugToggle, closeBtn)
 
   const switchRow = el('label', `${ROOT_CLASS}__row`)
   const switchLabel = el('span', `${ROOT_CLASS}__label`, '启用注入')
@@ -263,22 +267,17 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   const statusMain = el('div', `${ROOT_CLASS}__status-main`)
   const statusSub = el('div', `${ROOT_CLASS}__status-sub`)
   const statusActions = el('div', `${ROOT_CLASS}__status-actions`)
-  const debugToggle = el('button', `${ROOT_CLASS}__debug-toggle`, '详情')
-  debugToggle.type = 'button'
   const debugBox = el('div', `${ROOT_CLASS}__debug`)
   debugBox.hidden = true
   debugToggle.addEventListener('click', () => {
     debugBox.hidden = !debugBox.hidden
-    debugToggle.textContent = debugBox.hidden ? '详情' : '收起'
+    debugToggle.textContent = debugBox.hidden ? '日志' : '收起'
+    debugToggle.classList.toggle('is-open', !debugBox.hidden)
   })
   // 播放器把每一段弹幕的 Promise 按段号存在自己的内存里（DanmakuStore.allSegment），
   // 已经取过的那一段不会再请求第二次；bundle 里唯一能清这块缓存的 loadDmPbAll(reset)
   // 是死代码，也没有对外句柄。所以「这一段在我打开开关/选好集之前就取走了」这种情况，
   // 除了刷新页面没有别的补救办法。好在匹配结果按番名记着，刷新后第一段请求就能赶上。
-  //
-  // 文案上只给一句极短的「本段已缓存」，完整因果放在图标的 title 和「详情」里：
-  // 这是一条边缘状态，不值得为它常驻一整行长解释，也不能让它把状态区撑高。
-  // 按钮跟「详情」同一行 —— 都是「针对这条状态能做的动作」，放一起才有归属感。
   const pageReloadBtn = el('button', `${ROOT_CLASS}__status-reload`)
   pageReloadBtn.type = 'button'
   pageReloadBtn.hidden = true
@@ -286,10 +285,50 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   pageReloadBtn.innerHTML =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/>' +
-    '<path d="M21 3v6h-6"/></svg>'
+    '<path d="M21 3v6h-6"/></svg><span>刷新生效</span>'
   pageReloadBtn.addEventListener('click', () => location.reload())
 
-  statusActions.append(debugToggle, pageReloadBtn)
+  // 普通非番剧、非白名单视频默认跳过自动匹配，直接放行原生弹幕；
+  // 在状态卡内提供一键「立即匹配」和「加入名单」，不用再翻开下方折叠区。
+  const matchNowBtn = el('button', `${ROOT_CLASS}__status-btn`, '立即匹配')
+  matchNowBtn.type = 'button'
+  matchNowBtn.hidden = true
+  matchNowBtn.addEventListener('click', () => {
+    autoMatchSkipped = false
+    void ensureMatch()
+  })
+
+  const addWhitelistNowBtn = el('button', `${ROOT_CLASS}__status-btn`, '加入名单')
+  addWhitelistNowBtn.type = 'button'
+  addWhitelistNowBtn.hidden = true
+  addWhitelistNowBtn.addEventListener('click', () => {
+    const owner = readOwner()
+    if (owner) {
+      addWhitelistByMid(owner.mid)
+      autoMatchSkipped = false
+      void ensureMatch()
+      return
+    }
+    addWhitelistNowBtn.disabled = true
+    void resolveOwner()
+      .then((resolved) => {
+        if (detached) return
+        if (resolved) {
+          addWhitelistByMid(resolved.mid)
+          autoMatchSkipped = false
+          void ensureMatch()
+        } else {
+          whitelistTip.textContent = '拿不到当前视频的 UP 主'
+          statusSub.textContent = '拿不到当前视频的 UP 主，可点「立即匹配」或手动搜索'
+        }
+      })
+      .finally(() => {
+        addWhitelistNowBtn.disabled = false
+      })
+  })
+
+  statusActions.append(matchNowBtn, addWhitelistNowBtn, pageReloadBtn)
+  statusActions.hidden = true
   status.append(statusMain, statusSub, statusActions, debugBox)
 
   // URL 源
@@ -351,7 +390,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     'div',
     `${ROOT_CLASS}__section ${ROOT_CLASS}__section--row`
   )
-  whitelistTitle.append(el('span', undefined, '强制匹配UP主名单'))
+  whitelistTitle.append(el('span', undefined, '自动匹配 UP 主'))
   const whitelistCount = el('span', `${ROOT_CLASS}__fold-badge`)
   whitelistTitle.append(whitelistCount)
   // 折叠箭头与过滤器同款：白名单是低频操作（加一两个 UP 主就再也不动），
@@ -375,7 +414,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
 
   const whitelistSelfBtn = el('button', `${ROOT_CLASS}__minor`)
   whitelistSelfBtn.type = 'button'
-  whitelistSelfBtn.title = '把当前视频的 UP 主加进白名单'
+  whitelistSelfBtn.title = '把当前视频的 UP 主加入自动匹配名单'
   // 前面加个加号图标：让「这一整行是个按钮」一眼能看出来，
   // 纯文字虚线框容易被当成提示文案而不是可点的东西。
   whitelistSelfBtn.innerHTML =
@@ -727,6 +766,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     panel.hidden = !next
     button.classList.toggle('is-active', next)
     if (next) {
+      markOnboarded()
       // 打开时重算一次高度；之后只有窗口尺寸变了才重算
       placeButton()
       placePanel(true)
@@ -829,12 +869,22 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     setEnabled(config.enabled)
     render()
     if (config.enabled) {
-      void ensureMatch()
+      const keys = currentRestoreKeys()
+      if (shouldAutoMatchNow(keys)) {
+        autoMatchSkipped = false
+        void ensureMatch()
+      } else {
+        autoMatchSkipped = true
+        setExpecting(false)
+        render()
+      }
     } else {
+      autoMatchSkipped = false
       setComments(null)
       setLoading(null)
       setExpecting(false)
       clearToast()
+      render()
     }
   })
 
@@ -876,7 +926,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     whitelistList.textContent = ''
     if (!whitelist.length) {
       whitelistList.append(
-        el('div', `${ROOT_CLASS}__tip`, '还没有强制匹配的 UP 主')
+        el('div', `${ROOT_CLASS}__tip`, '还没有自动匹配的 UP 主')
       )
     } else {
       for (const item of whitelist) {
@@ -894,7 +944,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         name.rel = 'noopener noreferrer'
         name.title = `UID ${item.mid}（点击打开主页）`
         const remove = el('button', `${ROOT_CLASS}__icon`, '×')
-        remove.title = '移出白名单'
+        remove.title = '移出名单'
         remove.addEventListener('click', (e) => {
           e.stopPropagation()
           whitelist = whitelist.filter((o) => o.mid !== item.mid)
@@ -907,8 +957,8 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       }
     }
     whitelistTip.textContent = forced
-      ? '当前视频的 UP 主在白名单里：匹配出结果前先按住播放'
-      : '白名单 UP 主的视频会先暂停，等匹配出结果再开始'
+      ? '当前视频的 UP 主在名单中：自动匹配出结果前先暂停播放'
+      : '名单内 UP 主的视频会自动匹配，并在结果出来前先暂停播放'
   }
 
   /**
@@ -950,7 +1000,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // 白名单只提示这一次，后面「正在匹配番剧」「正在匹配集数」这些进度文案
     // 都不再带「白名单」前缀。每换一页重新说一遍，是为了让用户知道
     // 「这次暂停是名单造成的」，而不是以为播放器坏了。
-    showToast('当前 UP 主在强制匹配名单：匹配完成前暂停播放', {
+    showToast('当前 UP 主在自动匹配名单：匹配完成前暂停播放', {
       key: 'hold-tip',
       duration: 8000,
     })
@@ -978,7 +1028,13 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       // 结论还是「要按住」时不能只重绘就完事：换页已经把上一页的扣留和
       // 暂停监视作废了（见 beginForced 的注释），必须重新建立一遍。
       renderWhitelist()
-      if (forced) beginForced()
+      if (forced) {
+        beginForced()
+        if (config.enabled && autoMatchSkipped && !busy && !matchedAnime()) {
+          autoMatchSkipped = false
+          void ensureMatch()
+        }
+      }
       return
     }
     forced = nextForced
@@ -986,6 +1042,10 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     renderWhitelist()
     if (forced) {
       beginForced()
+      if (config.enabled && autoMatchSkipped && !busy && !matchedAnime()) {
+        autoMatchSkipped = false
+        void ensureMatch()
+      }
     } else {
       // 退出强制匹配：把我们按住的视频放开，别留着用户一个暂停的画面
       stopPauseWatch()
@@ -1241,6 +1301,69 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   let busy = false
   /** 这一轮匹配已经有结论了（成功或失败都算），白名单的暂停监视靠它收手 */
   let matchSettled = false
+  /** 非番剧、非白名单且无历史记忆/已存 URL 源的普通视频：跳过自动匹配，直接放行原生弹幕 */
+  let autoMatchSkipped = false
+  let onboarded = loadOnboarded() || whitelist.length > 0
+
+  function markOnboarded() {
+    if (onboarded) return
+    onboarded = true
+    saveOnboarded(true)
+  }
+
+  function maybeShowOnboarding() {
+    if (onboarded || opened || detached || !config.enabled) return
+    markOnboarded()
+    showToast('普通视频默认跳过自动匹配，如需加载弹幕请点右下角弹幕图标', {
+      key: 'onboarding',
+      duration: 9000,
+      action: {
+        label: '打开面板',
+        onClick: () => {
+          if (detached) return
+          clearToast('onboarding')
+          open(true)
+        },
+      },
+    })
+  }
+
+  function isBangumiPage() {
+    return (
+      currentInfo.source === 'bangumi' ||
+      /^\/bangumi\/play\b/.test(location.pathname)
+    )
+  }
+
+  function currentRestoreKeys(infoSnapshot = currentInfo, vid = currentVid) {
+    const keys = new Set<string>()
+    if (currentPageKey) keys.add(currentPageKey)
+    const vidKey = vidPageKeyOf(infoSnapshot, vid)
+    if (vidKey) keys.add(vidKey)
+    return [...keys]
+  }
+
+  function hasSavedUrlSources(keys: string[]) {
+    return keys.some((key) => Boolean(key) && loadSources(key).length > 0)
+  }
+
+  /**
+   * 确定性自动匹配门槛：只对以下四类页面自动触发匹配并预登记 setExpecting(true)，
+   * 普通非番剧、非白名单视频直接放行原生弹幕，避免无谓等待。
+   *   1. 番剧/电影页（bangumi）
+   *   2. 白名单 UP 主的视频
+   *   3. 曾手动或自动确认过映射的视频（rememberedAnimeFor）
+   *   4. 已保存过 URL 弹幕源的页面
+   */
+  function shouldAutoMatchNow(keys: string[]) {
+    if (isBangumiPage()) return true
+    if (forced || isWhitelisted(readOwner()?.mid)) return true
+    if (currentInfo.seriesName && rememberedAnimeFor(currentInfo.seriesName)) {
+      return true
+    }
+    if (hasSavedUrlSources(keys)) return true
+    return false
+  }
   /**
    * 番剧与集数都匹配成功，但这一集弹弹play 没有弹幕。
    *
@@ -1354,6 +1477,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // reloadHint 是「上一次探测到本段已缓存」的结论，属于旧的匹配轮次；
     // 不清的话新一轮会先显示上一轮的刷新提示。
     reloadHint = ''
+    autoMatchSkipped = false
     setComments(null)
   }
 
@@ -1433,7 +1557,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
       `过滤 ${stats.filtered} 条／合并重复 ${stats.merged} 条` +
         (stats.droppedNative ? `／密度裁剪 ${stats.droppedNative} 条` : '') +
         (stats.mergeMs ? `／本段合并 ${stats.mergeMs.toFixed(0)} ms` : ''),
-      `段 ${stats.lastSeg ?? '-'}／合至 ${stats.lastMergedSeg ?? '-'}`,
+      `段 ${stats.lastSeg ?? '-'}${stats.lastWindow ? `（${stats.lastWindow}）` : ''}／合至 ${stats.lastMergedSeg ?? '-'}`,
     ]
     let line = parts.join(' · ')
     // 把「要不要提示刷新」的真实判据摆出来，方便对照面板上的提示是否合理
@@ -1448,9 +1572,38 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     return line
   }
 
+  /** 控制条图标的极简小圆点与动态悬停提示 */
+  function updateMatchedIcon() {
+    const hasMatched =
+      config.enabled &&
+      ((matchedAnime() && (!emptyEpisodeHint || getTotalCount() > 0)) ||
+        getTotalCount() > 0)
+    button.classList.toggle('is-matched', hasMatched)
+    if (!config.enabled) {
+      button.title = '第三方弹幕（未开启）'
+    } else if (hasMatched && matchedAnime()) {
+      button.title = `第三方弹幕（已匹配：${anime!.name} · ${episode!.name}）`
+    } else if (hasMatched) {
+      button.title = '第三方弹幕（已加载 URL 弹幕）'
+    } else if (autoMatchSkipped) {
+      button.title = '第三方弹幕（未自动匹配，点击可立即匹配或加入名单）'
+    } else {
+      button.title = '第三方弹幕'
+    }
+  }
+
   function renderStatus() {
     const stats = getStats()
     pageReloadBtn.hidden = true
+    matchNowBtn.hidden = true
+    addWhitelistNowBtn.hidden = true
+    updateMatchedIcon()
+    renderStatusBody(stats)
+    statusActions.hidden =
+      matchNowBtn.hidden && addWhitelistNowBtn.hidden && pageReloadBtn.hidden
+  }
+
+  function renderStatusBody(stats: ReturnType<typeof getStats>) {
 
     if (!config.enabled) {
       statusMain.textContent = '未开启'
@@ -1535,6 +1688,14 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
           statusSub.textContent = `共 ${total} 条，当前分段已注入 ${stats.injected} 条`
         }
       }
+      debugBox.textContent = debugLine(stats)
+      return
+    }
+    if (autoMatchSkipped && !busy && !matchedAnime() && !notice) {
+      statusMain.textContent = '未自动匹配'
+      statusSub.textContent = '非番剧页且 UP 主不在名单中，已直接放行原生弹幕'
+      matchNowBtn.hidden = false
+      addWhitelistNowBtn.hidden = false
       debugBox.textContent = debugLine(stats)
       return
     }
@@ -1625,9 +1786,17 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
           : '本段已缓存，刷新生效'
         pageReloadBtn.hidden = false
       } else if (stats.filtered > 0 || stats.droppedNative > 0) {
-        statusSub.textContent = `当前分段没有可注入的弹幕，过滤器已作用在原生弹幕上（过滤 ${
-          stats.filtered
-        }${stats.droppedNative ? ` · 密度裁剪 ${stats.droppedNative}` : ''}）`
+        const total = availableTotal()
+        const zeroExtra = [
+          stats.filtered ? `过滤 ${stats.filtered}` : '',
+          stats.merged ? `合并 ${stats.merged}` : '',
+          stats.droppedNative ? `密度裁剪 ${stats.droppedNative}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        statusSub.textContent = total
+          ? `共 ${total} 条，当前分段已注入 0 条${zeroExtra ? `（${zeroExtra}）` : ''}`
+          : `当前分段没有可注入的弹幕，过滤器已作用在原生弹幕上（${zeroExtra}）`
       } else if (stats.requests === 0) {
         statusSub.textContent = '等待播放器请求弹幕…'
       } else if (stats.reads === 0) {
@@ -1919,6 +2088,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
 
   async function ensureMatch() {
     if (!config.enabled) return
+    autoMatchSkipped = false
     // 先登记「马上要匹配」，再去干那些耗时的事（读页面信息、恢复 URL 源、一次网络往返）。
     // 播放器的首段请求几乎总是落在这段空档里，没这个预登记它就只能被告知
     // 「没有匹配」而放行——首段于是永久丢掉，到第二段才开始有第三方弹幕。
@@ -2045,6 +2215,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
 
   async function pickAnime(item: AnimeItem, opts: { silent?: boolean } = {}) {
     const seq = matchSeq
+    autoMatchSkipped = false
     busy = true
     notice = '读取集数…'
     anime = item
@@ -2200,6 +2371,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     // 否则它晚一步回来会把用户刚搜出来的候选列表盖掉。
     matchSeq++
     const seq = matchSeq
+    autoMatchSkipped = false
     busy = true
     notice = '搜索中…'
     candidateList = []
@@ -2263,6 +2435,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     urlError = ''
     try {
       const entry = await addSource(url)
+      autoMatchSkipped = false
       urlInput.value = ''
       if (!config.enabled) {
         // 开关关着的时候注入根本不会发生，弹「已加载 N 条」只会让人以为
@@ -2302,8 +2475,17 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
     }
   }
 
+  function isSupportedSourceUrl(raw: string): boolean {
+    try {
+      return Boolean(findSource(new URL(raw)))
+    } catch {
+      return false
+    }
+  }
+
   async function onPasteUrl() {
     urlError = ''
+    let autoAdd = false
     try {
       if (!navigator.clipboard?.readText) throw new Error('clipboard-unavailable')
       const text = (await navigator.clipboard.readText()).trim()
@@ -2313,13 +2495,18 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         return
       }
       urlInput.value = text
-      urlInput.focus()
+      if (isSupportedSourceUrl(text)) {
+        autoAdd = true
+      } else {
+        urlInput.focus()
+      }
     } catch {
       urlError = '浏览器未授予剪贴板权限，请使用 Ctrl+V'
       urlErrorIsError = true
     } finally {
       render()
     }
+    if (autoAdd) await onAddUrl()
   }
 
   urlAddBtn.addEventListener('click', () => void onAddUrl())
@@ -2399,11 +2586,14 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   // 先把上个视频的扣留状态清掉：新页面的第一段请求不该被上一页的白名单结论拖住，
   // 真正的结论由 syncForced 异步下发。
   setHold(false)
-  // 预登记「马上要匹配」。必须在这一行就置上，不能等 ensureMatch：
-  // 下面那段 async 要先按 bvid 校标题、再 restoreSources（都可能等网络），
-  // 而播放器的首段 seg.so 请求往往在这之前就到了。之前只有 ensureMatch
-  // 开头置真，刷新页面后时序照样抢不过，于是「点了刷新生效，弹幕还是没合并」。
-  if (config.enabled) setExpecting(true)
+  const initialRestoreKeys = currentRestoreKeys(info, currentVid)
+  // 仅在满足自动匹配门槛的页面预登记「马上要匹配」；普通非番剧、非白名单
+  // 视频直接放行首段原生弹幕，不做无谓扣留。
+  if (config.enabled && shouldAutoMatchNow(initialRestoreKeys)) {
+    setExpecting(true)
+  } else {
+    setExpecting(false)
+  }
   // 白名单结论要在第一段弹幕请求到达之前就定下来（hook 靠 setHold 决定扣不扣），
   // 所以这里不 await，和其他初始化并行跑。
   void syncForced()
@@ -2411,10 +2601,7 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
   void (async () => {
     // 来源可能是在更早一轮用另一种 key 保存的（cid 与 vid key 都保留作
     // fallback），恢复成功后会自动迁移到当前 canonical key。
-    const restoreKeys = new Set<string>()
-    if (currentPageKey) restoreKeys.add(currentPageKey)
-    const initialVidKey = vidPageKeyOf(info, currentVid)
-    if (initialVidKey) restoreKeys.add(initialVidKey)
+    const restoreKeys = new Set<string>(initialRestoreKeys)
 
     // 挂载时先把「这真的属于当前 URL 的那条视频吗」验一遍。
     //
@@ -2453,9 +2640,20 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         render()
       }
     }
-    // 匹配会等待这项恢复任务，避免 URL 源慢于弹弹play时首段漏注入。
-    void startUrlRestore([...restoreKeys])
-    if (config.enabled) void ensureMatch()
+    const keys = [...restoreKeys]
+    // 只有当前页确实存过 URL 源时才启动恢复，避免普通视频上触发无谓的 urlRestoring 等待。
+    if (hasSavedUrlSources(keys)) void startUrlRestore(keys)
+    if (config.enabled) {
+      if (shouldAutoMatchNow(keys)) {
+        autoMatchSkipped = false
+        void ensureMatch()
+      } else {
+        autoMatchSkipped = true
+        setExpecting(false)
+        render()
+        maybeShowOnboarding()
+      }
+    }
   })()
 
   /**
@@ -2536,8 +2734,21 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         searchInput.value = cleanTitle(next.seriesName)
         resetMatch('')
         setCid(next.cid)
-        render()
-        if (config.enabled) void ensureMatch()
+        if (config.enabled) {
+          const keys = currentRestoreKeys()
+          if (shouldAutoMatchNow(keys)) {
+            autoMatchSkipped = false
+            render()
+            void ensureMatch()
+          } else {
+            autoMatchSkipped = true
+            setExpecting(false)
+            render()
+            maybeShowOnboarding()
+          }
+        } else {
+          render()
+        }
       }
       return
     }
@@ -2611,8 +2822,19 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
           render()
         }
       }
-      void startUrlRestore([...restoreKeys])
-      if (config.enabled) void ensureMatch()
+      const keys = [...restoreKeys]
+      if (hasSavedUrlSources(keys)) void startUrlRestore(keys)
+      if (config.enabled) {
+        if (shouldAutoMatchNow(keys)) {
+          autoMatchSkipped = false
+          void ensureMatch()
+        } else {
+          autoMatchSkipped = true
+          setExpecting(false)
+          render()
+          maybeShowOnboarding()
+        }
+      }
     })()
   }
 
@@ -2714,8 +2936,19 @@ export function mountPanel(info: BiliPageInfo): PanelHandle {
         // 不重做这一遍就会出现「切集之后既不暂停也不扣留」。
         if (forced) beginForced()
         void (async () => {
-          void startUrlRestore([nextKey, vidPageKeyOf(next, currentVid)].filter(Boolean))
-          if (config.enabled) void ensureMatch()
+          const keys = [nextKey, vidPageKeyOf(next, currentVid)].filter(Boolean)
+          if (hasSavedUrlSources(keys)) void startUrlRestore(keys)
+          if (config.enabled) {
+            if (shouldAutoMatchNow(keys)) {
+              autoMatchSkipped = false
+              void ensureMatch()
+            } else {
+              autoMatchSkipped = true
+              setExpecting(false)
+              render()
+              maybeShowOnboarding()
+            }
+          }
         })()
       })
       .catch((error) => {

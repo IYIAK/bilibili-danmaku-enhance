@@ -13,6 +13,7 @@
     // 所以这里也照原样来：不写 display:flex，盒子高度/行高全交给
     // .bpx-player-ctrl-btn（22px/行高 22，全屏 43px/行高 32）。
     // flex 居中和原生的基线对齐差半个 x-height，实测全屏会偏 5.5px。
+    position: relative;
     margin: 0;
     padding: 0;
     border: 0;
@@ -88,6 +89,21 @@
       color: #fb7299;
     }
 
+    // 匹配成功 / 有第三方弹幕就绪时的极简圆点标记：
+    // 4px 静态小圆点挂在图标右上角，不发光、无动画、不改变盒模型与垂直对齐。
+    &.is-matched::after {
+      content: '';
+      position: absolute;
+      top: 1px;
+      right: 4px;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: #fb7299;
+      opacity: 0.85;
+      pointer-events: none;
+    }
+
     // 全屏 / 宽屏下原生按钮和图标都变大（54×43、图标 28px）。
     // 注意**不要**写 height:auto —— 控制条容器是 `display:flex`，
     // 子项一旦高度自适应就会被 align-items:stretch 拉到整行 56px，
@@ -101,6 +117,13 @@
 
         .bpx-common-svg-icon {
           height: 28px;
+        }
+
+        &.is-matched::after {
+          top: 4px;
+          right: 10px;
+          width: 4px;
+          height: 4px;
         }
       }
 
@@ -133,6 +156,11 @@
 
       .bpx-common-svg-icon {
         height: 20px;
+      }
+
+      &.is-matched::after {
+        top: 5px;
+        right: 5px;
       }
     }
   }
@@ -333,39 +361,39 @@
     white-space: pre-line;
   }
 
-  // 「详情」和「刷新」同一行：都是针对这条状态能做的动作
+  // 状态卡底部的业务按钮行（无按钮时整行隐藏）
   &__status-actions {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-top: 4px;
+    margin-top: 6px;
+
+    &[hidden] {
+      display: none;
+    }
   }
 
-  // 「刷新」补救按钮：只在「本段已缓存」时出现，图标态推到这一行最右端
-  &__status-reload {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 18px;
-    height: 18px;
-    margin-left: auto;
-    padding: 0;
-    border: 0;
+  // 状态卡里的轻量一键按钮（如「未自动匹配」时的「立即匹配」「加入名单」）
+  &__status-btn {
+    padding: 2px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 4px;
-    background: none;
-    color: #60a5fa;
+    background: rgba(255, 255, 255, 0.08);
+    color: #e5e7eb;
+    font-size: 11px;
+    line-height: 1.5;
     cursor: pointer;
-    transition: background-color 0.15s;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s;
 
-    svg {
-      width: 13px;
-      height: 13px;
-      display: block;
+    &:hover:not(:disabled) {
+      background: rgba(251, 114, 153, 0.18);
+      border-color: rgba(251, 114, 153, 0.45);
+      color: #fff;
     }
 
-    &:hover {
-      background: rgba(96, 165, 250, 0.18);
-      color: #93c5fd;
+    &:disabled {
+      opacity: 0.5;
+      cursor: default;
     }
 
     &[hidden] {
@@ -373,17 +401,64 @@
     }
   }
 
-  &__debug-toggle {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: #60a5fa;
+  // 「刷新生效」补救按钮：放在状态卡左下角，带文字更直观
+  &__status-reload {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    border-radius: 4px;
+    background: rgba(96, 165, 250, 0.12);
+    color: #93c5fd;
     font-size: 11px;
-    line-height: 1;
+    line-height: 1.5;
     cursor: pointer;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+
+    svg {
+      width: 12px;
+      height: 12px;
+      display: block;
+    }
 
     &:hover {
-      text-decoration: underline;
+      background: rgba(96, 165, 250, 0.22);
+      border-color: rgba(96, 165, 250, 0.55);
+      color: #bfdbfe;
+    }
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  // 顶栏版本号右侧的「日志」微弱小标签
+  &__debug-toggle {
+    margin-left: 8px;
+    // 跟右边「×」之间留出间距：header 是 space-between，这里不加 margin
+    // 两个按钮会贴在一起，看着像一整个控件。
+    margin-right: 8px;
+    padding: 1px 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    color: #8b93a1;
+    font-size: 10px;
+    line-height: 1.5;
+    cursor: pointer;
+    transition: color 0.15s, background-color 0.15s, border-color 0.15s;
+
+    &:hover {
+      color: #e5e7eb;
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.16);
+    }
+
+    &.is-open {
+      color: #e5e7eb;
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.22);
     }
   }
 
